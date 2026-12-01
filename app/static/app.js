@@ -743,7 +743,8 @@ uploadBtn.addEventListener("click", async () => {
     const uploadedNames = data.uploaded.map(u => u.filename);
     const uploadMsg = addMessage("assistant",
       `**${data.uploaded.length} file${data.uploaded.length > 1 ? "s" : ""} added.**\n\n` +
-      `${data.session.document_count} passages are ready for questions.`
+      `${data.session.document_count} passages are ready for questions.` +
+      (data.session.masked ? ` ${data.session.masked} personal detail${data.session.masked > 1 ? "s" : ""} (emails, phone, ID or card numbers) were masked before anything reached the AI.` : "")
     );
 
     // Add clickable file badges to the message

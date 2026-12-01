@@ -12,7 +12,8 @@ A production-ready **Retrieval-Augmented Generation (RAG)** application that let
 
 | Feature | Details |
 |---|---|
-| **Multi-format Upload** | PDF, DOCX, DOC, TXT, Markdown, CSV - drag & drop or browse (5 MB per file) |
+| **Multi-format Upload** | PDF, DOCX, TXT, Markdown, CSV - drag & drop or browse (5 MB per file) |
+| **Personal Data Masking** | Emails, phone, ID, card and account numbers are masked by [PII Shield](https://github.com/harshitrajchaurasia/pii-shield) before a document is indexed, so they never reach the model; names and places are kept (`PII_MASK_NAMES=1` masks them too). If PII Shield is down, the upload is refused |
 | **Vector Search** | FAISS similarity search with local `bge-small-en-v1.5` embeddings, so uploads cost nothing |
 | **Model Fallback** | Claude answers by default; if it errors or is rate-limited, Grok takes over automatically |
 | **Conversational Memory** | The last 3 Q&A turns go back to the model for natural follow-ups |
@@ -164,12 +165,13 @@ My-Own-RAG-Bot/
 
 1. **Upload** - User drops files into the sidebar
 2. **Parse** - PyPDF2 / python-docx / plain text extraction
-3. **Chunk** - RecursiveCharacterTextSplitter (1000 tokens, 150 overlap)
-4. **Embed** - `BAAI/bge-small-en-v1.5` runs locally on CPU (fastembed)
-5. **Store** - FAISS in-memory vector store (per session)
-6. **Query** - User question -> embedding -> top-4 similarity search
-7. **Generate** - Claude (Grok as fallback) answers with retrieved context + recent history; token usage is priced and added to the budget
-8. **Cite** - Source document snippets returned alongside the answer
+3. **Mask** - the text goes through PII Shield (`PII_SHIELD_URL`); contact, ID and money details become `[EMAIL]`, `[PHONE]`, `[SSN]`...
+4. **Chunk** - RecursiveCharacterTextSplitter (1000 characters, 150 overlap)
+5. **Embed** - `BAAI/bge-small-en-v1.5` runs locally on CPU (fastembed)
+6. **Store** - FAISS in-memory vector store (per session)
+7. **Query** - User question -> embedding -> top-6 similarity search
+8. **Generate** - Claude (Grok as fallback) answers with retrieved context + recent history; token usage is priced and added to the budget
+9. **Cite** - Source document snippets returned alongside the answer
 
 ---
 

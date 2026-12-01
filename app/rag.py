@@ -20,10 +20,12 @@ import io
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
 from collections import deque
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
@@ -298,6 +300,7 @@ def _get_session(session_id: str) -> dict:
             "file_names": [],
             "raw_texts": {},      # filename -> extracted plain text for preview
             "document_count": 0,
+            "masked": 0,          # personal details masked across this session's documents
             "created_at": time.time(),
             "last_active": time.time(),
         }
@@ -370,6 +373,84 @@ def parse_document(filename: str, content: bytes) -> str:
     if ext == ".docx":
         return _parse_docx(content)
     return _parse_txt(content)
+
+
+# ---------------------------------------------------------------------------
+# Personal data masking (PII Shield, github.com/harshitrajchaurasia/pii-shield)
+# ---------------------------------------------------------------------------
+# Every document is masked before it is chunked, so contact, ID and money details (emails, phones, SSNs, cards,
+# accounts, IPs, passwords...) never reach the embeddings, the answer model or the preview. Names, places,
+# organisations, links and similar tokens are put back: in a document they are usually what people ask about, and
+# PII Shield's name rules also catch product names ("Anthropic Claude" -> [NAME]). PII_MASK_NAMES=1 masks names
+# and places too. Empty PII_SHIELD_URL = no masking (local dev). When it is set and PII Shield fails, the upload
+# fails: nothing unmasked is kept.
+
+PII_SHIELD_URL = os.getenv("PII_SHIELD_URL", "").rstrip("/")
+MASK_NAMES = os.getenv("PII_MASK_NAMES", "") == "1"
+# Only these come back; any other type, including ones added to PII Shield later, stays masked.
+_RESTORE = {"ORG", "URL", "HOSTNAME", "TICKET", "ASSET_ID"} | (set() if MASK_NAMES else {"NAME", "LOCATION"})
+_MASK_PIECE = 50_000  # PII Shield takes up to 100k characters a request
+_WORDS = re.compile(r"\[[A-Z_]+\]|\w+|\s+|[^\w\s]")
+_KEPT = re.compile(r"(?:\s*\[(?:" + "|".join(sorted(_RESTORE)) + r")\]\s*)+")
+
+
+def _pieces(text: str, size: int = _MASK_PIECE) -> list[str]:
+    """Split at a line break (else a space) so every piece fits in one PII Shield request."""
+    out = []
+    while len(text) > size:
+        cut = text.rfind("\n", 0, size)
+        if cut < size // 2:
+            cut = text.rfind(" ", 0, size)
+        cut = cut if cut > 0 else size
+        out.append(text[:cut])
+        text = text[cut:]
+    return out + [text]
+
+
+def _unmask(sent: str, got: str) -> str:
+    """Put back the words where PII Shield's only change was a token of a restorable type. PII Shield keeps line
+    breaks, so lines are paired up and diffed word by word (a whole-document diff is quadratic). If the line
+    counts differ, the masked text is kept as it is: the safe side."""
+    a, b = sent.split("\n"), got.split("\n")
+    return "\n".join(map(_unmask_line, a, b)) if len(a) == len(b) else got
+
+
+def _unmask_line(sent: str, got: str) -> str:
+    """ponytail: a token the diff can't pair with its words stays masked."""
+    if sent == got:
+        return got
+    a, b = _WORDS.findall(sent), _WORDS.findall(got)
+    out = []
+    for op, i1, i2, j1, j2 in SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        new = "".join(b[j1:j2])
+        out.append("".join(a[i1:i2]) if op == "replace" and _KEPT.fullmatch(new) else new)
+    return "".join(out)
+
+
+def mask_pii(text: str, post=None) -> tuple[str, int]:
+    """(masked text, how many details stayed masked). Raises ValueError if PII Shield can't be reached."""
+    if not PII_SHIELD_URL:
+        return text, 0
+    import httpx
+    post = post or httpx.post
+    text = text.replace("\x00", "")  # PDFs sometimes carry null bytes; PII Shield rejects them
+    out = []
+    try:
+        for piece in _pieces(text):
+            if not piece.strip():
+                out.append(piece)
+                continue
+            core = piece.strip()  # PII Shield trims the ends; keep them here so pieces join back exactly
+            lead, trail = piece[:len(piece) - len(piece.lstrip())], piece[len(piece.rstrip()):]
+            r = post(f"{PII_SHIELD_URL}/api/redact-text", json={"text": core, "fast_mode": not MASK_NAMES}, timeout=60)
+            r.raise_for_status()
+            out.append(lead + _unmask(core, r.json()["redacted_text"]) + trail)
+    except Exception as exc:
+        logger.warning("PII Shield failed: %r", exc)
+        raise ValueError("Couldn't mask personal details in this document (the masking service didn't answer), "
+                         "so it wasn't added. Please try again in a minute.") from exc
+    masked = "".join(out)
+    return masked, len(re.findall(r"\[[A-Z_]+\]", masked)) - len(re.findall(r"\[[A-Z_]+\]", text))
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +585,7 @@ def ingest_document(session_id: str, filename: str, content: bytes) -> None:
     text = parse_document(filename, content)
     if not text.strip():
         raise ValueError(f"Could not extract any text from '{filename}'.")
+    text, masked = mask_pii(text)
     used = sum(len(t) for t in session["raw_texts"].values())
     if used + len(text) > MAX_TEXT_CHARS:
         raise ValueError(
@@ -527,6 +609,7 @@ def ingest_document(session_id: str, filename: str, content: bytes) -> None:
     session["file_names"].append(filename)
     session["raw_texts"][filename] = text
     session["document_count"] += len(documents)
+    session["masked"] += masked
 
     if session["vector_store"] is None:
         session["vector_store"] = FAISS.from_documents(documents, embeddings)
@@ -712,6 +795,7 @@ def get_session_info(session_id: str) -> dict:
         "session_id": session_id,
         "file_names": session["file_names"],
         "document_count": session["document_count"],
+        "masked": session.get("masked", 0),
         "ready": session["vector_store"] is not None,
     }
 
@@ -829,8 +913,9 @@ practices including vector search, streaming responses, and session isolation.
 2. **Session isolation** -- Each user gets their own vector store
 3. **Streaming responses** -- Token-by-token SSE with pipeline visibility
 4. **Source citations** -- Every answer references exact document passages
-5. **Spend controls** -- Every LLM call is metered against a fixed dollar budget, with a daily cap
-6. **Auto-cleanup** -- Idle sessions are cleared after 2 hours
+5. **Privacy** -- Emails, phone numbers, ID, card and account numbers are masked by PII Shield before indexing
+6. **Spend controls** -- Every LLM call is metered against a fixed dollar budget, with a daily cap
+7. **Auto-cleanup** -- Idle sessions are cleared after 2 hours
 
 ## RAG Pipeline
 When a user asks a question:
