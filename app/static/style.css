@@ -1607,14 +1607,18 @@ body {
 
 /* -- Sign out (hosted demo login) -- */
 .signout-link {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35em;
   font-size: 0.75rem;
   color: var(--text-muted);
   text-decoration: none;
   margin-top: 0.5rem;
 }
 .signout-link:hover { color: var(--accent); }
-.sidebar-links { display: flex; justify-content: space-between; gap: 1rem; }
+.sidebar-links { display: flex; flex-wrap: wrap; column-gap: 0.9rem; }
+.signout-link svg { width: 1.1em; height: 1.1em; flex: none; }
+.signout-end { margin-left: auto; }
 
 /* -- Citations, quote checks, model picker ------------------------------- */
 sup.cite {
