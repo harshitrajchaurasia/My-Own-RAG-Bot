@@ -34,7 +34,9 @@ from app.rag import (
     generate_followups,
     generate_suggestions,
     get_active_provider,
+    default_model,
     get_budget,
+    get_model_choices,
     get_document_text,
     get_session_info,
     get_usage_stats,
@@ -129,6 +131,8 @@ AI_DOWN = "The AI service is having trouble right now. Please try again in a min
 
 class ChatRequest(BaseModel):
     question: str
+    model: str | None = None   # one of /api/provider "choices"; default when empty
+    web: bool = False          # let Claude search the web (metered: 1 cent a search, up to 2 an answer)
 
 
 class SessionResponse(BaseModel):
@@ -146,7 +150,7 @@ async def provider_info():
         get_active_provider()
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return get_active_provider()
+    return {**get_active_provider(), "choices": get_model_choices(), "default": default_model()}
 
 
 @app.get("/api/stats", summary="Usage statistics")
@@ -278,7 +282,7 @@ async def chat_stream_endpoint(session_id: str, body: ChatRequest):
 
     async def event_generator():
         try:
-            async for event in chat_stream(session_id, body.question):
+            async for event in chat_stream(session_id, body.question, body.model, body.web):
                 yield f"data: {json.dumps(event)}\n\n"
         except ValueError as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"

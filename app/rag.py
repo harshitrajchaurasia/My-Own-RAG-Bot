@@ -20,12 +20,13 @@ import asyncio
 import io
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import AsyncIterator, Optional
@@ -202,6 +203,9 @@ PRICES = {
     "gpt-4o-mini": (0.15, 0.60),
 }
 _FALLBACK_PRICE = (5.00, 25.00)
+WEB_SEARCH_USD = 0.01      # Anthropic web search: $10 per 1,000 searches, on top of tokens
+WEB_MAX_SEARCHES = 2       # per answer
+CLAUDE_MAX_TOKENS = 3000   # thinking counts toward it; effort is low, so most answers use far less
 
 
 class BudgetExceeded(RuntimeError):
@@ -236,24 +240,24 @@ def get_budget() -> dict:
     }
 
 
-def check_budget() -> None:
-    """Raise ``BudgetExceeded`` if the next LLM call could go over a cap."""
+def check_budget(reserve: float = CALL_RESERVE_USD) -> None:
+    """Raise ``BudgetExceeded`` if the next LLM call (worst case ``reserve`` dollars) could go over a cap."""
     b = get_budget()
-    if b["remaining_usd"] < CALL_RESERVE_USD:
+    if b["remaining_usd"] < reserve:
         raise BudgetExceeded(
             f"The ${BUDGET_USD:.2f} demo budget has been used up, so new questions "
             "are paused. Thanks for trying QuillShift!"
         )
-    if b["spent_today_usd"] > DAILY_BUDGET_USD - CALL_RESERVE_USD:
+    if b["spent_today_usd"] > DAILY_BUDGET_USD - reserve:
         raise BudgetExceeded(
             "Today's share of the demo budget is used up. "
             "Please come back tomorrow (resets at midnight UTC)."
         )
 
 
-def record_usage(model: str, input_tokens: int, output_tokens: int) -> float:
+def record_usage(model: str, input_tokens: int, output_tokens: int, searches: int = 0) -> float:
     pin, pout = PRICES.get(model, _FALLBACK_PRICE)
-    cost = (input_tokens * pin + output_tokens * pout) / 1_000_000
+    cost = (input_tokens * pin + output_tokens * pout) / 1_000_000 + searches * WEB_SEARCH_USD
     with _budget_lock:
         b = _load_budget()
         b["spent_usd"] += cost
@@ -264,8 +268,8 @@ def record_usage(model: str, input_tokens: int, output_tokens: int) -> float:
         tmp = BUDGET_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(b, indent=1))
         tmp.replace(BUDGET_FILE)
-    logging.getLogger("uvicorn.error").info("llm usage model=%s in=%d out=%d usd=%.5f total=%.4f",
-                model, input_tokens, output_tokens, cost, b["spent_usd"])
+    logging.getLogger("uvicorn.error").info("llm usage model=%s in=%d out=%d searches=%d usd=%.5f total=%.4f",
+                model, input_tokens, output_tokens, searches, cost, b["spent_usd"])
     return cost
 
 
@@ -307,6 +311,8 @@ def _get_session(session_id: str) -> dict:
             "raw_texts": {},      # filename -> extracted plain text for preview
             "document_count": 0,
             "masked": 0,          # personal details masked across this session's documents
+            "keyword": _Keyword(),  # BM25 over the same passages, for hybrid search
+            "plain": "",          # all documents as plain lowercase words, for checking quotes
             "created_at": time.time(),
             "last_active": time.time(),
         }
@@ -464,20 +470,24 @@ def mask_pii(text: str, post=None) -> tuple[str, int]:
 # ---------------------------------------------------------------------------
 
 _SYSTEM_PROMPT = (
-    "You are QuillShift, an expert document analysis assistant. "
-    "Your role is to provide precise, well-structured answers strictly based "
-    "on the provided document context. Follow these rules:\n\n"
-    "1. Only answer from the context below -- never fabricate information.\n"
-    "2. If the context is insufficient, clearly state what is missing.\n"
-    "3. Use markdown formatting: **bold** for key terms, bullet points for "
-    "lists, `code` for technical terms, and headers where appropriate.\n"
-    "4. When quoting the document, use > blockquote formatting.\n"
-    "5. Be thorough but concise -- aim for clarity over length.\n"
-    "6. Keep a plain, professional tone. Do not use emojis.\n"
-    "7. The excerpts below are retrieved fresh for each question. Earlier answers "
-    "were based on other excerpts, so never retract or 'correct' an earlier answer "
-    "just because its source is not in the excerpts shown now.\n\n"
-    "Context:\n{context}"
+    "You are QuillShift, an expert document analysis assistant. Answer strictly from the numbered "
+    "document passages below. Follow these rules:\n\n"
+    "1. Use only what the passages say. Never fabricate facts, numbers or names.\n"
+    "2. After every sentence that uses a passage, cite it by number, like [2] or [1][3]. "
+    "Only cite numbers that appear below.\n"
+    "3. If the passages don't answer the question, say so plainly and say what is missing. Don't guess.\n"
+    "4. When you quote, copy the words exactly as written, put them in a > blockquote, and cite them.\n"
+    "5. Use markdown: **bold** for key terms, bullet points for lists, `code` for technical terms.\n"
+    "6. Be thorough but concise. Plain, professional tone, no emojis.\n"
+    "7. The passages are retrieved fresh for each question. Earlier answers were based on other "
+    "passages, so never retract or 'correct' an earlier answer just because its source is not shown now.\n"
+    "{web}\n"
+    "Passages:\n{context}"
+)
+_WEB_RULE = (
+    "8. Web search is available. Use it only when the passages don't cover the question or the user asks "
+    "for current or outside information. Keep the two apart: say which facts come from the documents "
+    "and which from the web.\n"
 )
 
 _PROMPT = ChatPromptTemplate.from_messages(
@@ -488,29 +498,104 @@ _PROMPT = ChatPromptTemplate.from_messages(
     ]
 )
 
+_MARKER = re.compile(r"\s?\[W?\d+\]")
+
 
 def _format_docs(docs: list[Document]) -> str:
-    return "\n\n".join(doc.page_content for doc in docs)
+    return "\n\n".join(f"[{i}] ({d.metadata.get('source', 'document')})\n{d.page_content}"
+                       for i, d in enumerate(docs, 1))
 
 
-def _retrieve_docs(vector_store: FAISS, question: str) -> list[Document]:
-    """Retrieve relevant documents for the given question."""
-    retriever = vector_store.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 6},
-    )
-    return retriever.invoke(question)
+def _history(session: dict) -> list:
+    """Last turns for the model, without old [n] markers: they pointed at that turn's passages, not this one's."""
+    out = []
+    for m in session["chat_history"][-MAX_HISTORY_MESSAGES:]:
+        out.append(AIMessage(content=_MARKER.sub("", m.content)) if isinstance(m, AIMessage) else m)
+    return out
 
 
-def _get_llm(*, streaming: bool = False, model_idx: int | None = None, max_tokens: int = ANSWER_MAX_TOKENS):
-    """Return the LLM instance for the given (or current) model index."""
+# -- Hybrid retrieval: meaning (FAISS) + keywords (BM25), merged by reciprocal rank -----------------
+# On a 54-passage, 26-question retrieval test (three project READMEs), top-6 hits went from 23/26 to 25/26
+# and MRR from 0.65 to 0.88, for ~1 ms. Keywords catch exact numbers, names and ids that embeddings blur.
+# A local cross-encoder (jina-reranker-v1-tiny) found 26/26 but took ~4 s a question on one CPU.
+
+TOP_K = 6
+_CANDIDATES = 20
+_TOKEN = re.compile(r"[a-z0-9$%]+")
+
+
+def _plain(text: str) -> str:
+    return " ".join(_TOKEN.findall(text.lower()))
+
+
+class _Keyword:
+    """BM25 over a session's passages. ponytail: rebuilt stats per query, fine for a few hundred passages."""
+
+    def __init__(self):
+        self.docs: list[Document] = []
+        self.tfs: list[Counter] = []
+        self.df: Counter = Counter()
+
+    def add(self, docs: list[Document]) -> None:
+        for d in docs:
+            tf = Counter(_TOKEN.findall(d.page_content.lower()))
+            self.docs.append(d)
+            self.tfs.append(tf)
+            self.df.update(tf.keys())
+
+    def search(self, question: str, k: int) -> list[Document]:
+        n = len(self.docs)
+        if not n:
+            return []
+        lens = [sum(tf.values()) for tf in self.tfs]
+        avg = sum(lens) / n
+        words = set(_TOKEN.findall(question.lower()))
+        idf = {w: math.log(1 + (n - self.df[w] + 0.5) / (self.df[w] + 0.5)) for w in words if w in self.df}
+        scores = []
+        for i, tf in enumerate(self.tfs):
+            s = sum(idf[w] * tf[w] * 2.5 / (tf[w] + 1.5 * (0.25 + 0.75 * lens[i] / avg)) for w in idf if w in tf)
+            if s > 0:
+                scores.append((s, i))
+        return [self.docs[i] for _, i in sorted(scores, reverse=True)[:k]]
+
+
+def _retrieve_scored(session: dict, question: str) -> tuple[list[Document], list[float], list[str]]:
+    """Top passages by hybrid search, each with its cosine similarity to the question (embeddings are
+    unit-length; FAISS returns squared L2, so cosine = 1 - d/2) and how it was found."""
+    emb = _get_embeddings()
+    qv = emb.embed_query(question)
+    store = session["vector_store"]
+    rrf: Counter = Counter()
+    by_key: dict = {}
+    cos: dict = {}
+    via: dict = {}
+    for r, (d, dist) in enumerate(store.similarity_search_with_score_by_vector(qv, k=_CANDIDATES)):
+        key = (d.metadata.get("source"), d.page_content)
+        rrf[key] += 1 / (60 + r)
+        by_key[key], cos[key], via[key] = d, 1 - float(dist) / 2, {"meaning"}
+    for r, d in enumerate(session["keyword"].search(question, _CANDIDATES)):
+        key = (d.metadata.get("source"), d.page_content)
+        rrf[key] += 1 / (60 + r)
+        by_key.setdefault(key, d)
+        via.setdefault(key, set()).add("keywords")
+    top = [k for k, _ in rrf.most_common(TOP_K)]
+    missing = [k for k in top if k not in cos]  # found by keywords only: score them the same way
+    if missing:
+        for k, v in zip(missing, emb.embed_documents([k[1] for k in missing])):
+            cos[k] = sum(a * b for a, b in zip(qv, v))
+    return ([by_key[k] for k in top], [round(max(0.0, min(1.0, cos[k])), 3) for k in top],
+            ["both" if len(via[k]) == 2 else next(iter(via[k])) for k in top])
+
+
+def _get_llm(*, streaming: bool = False, model_idx: int | None = None, max_tokens: int = ANSWER_MAX_TOKENS,
+             entry: dict | None = None):
+    """Return the LLM instance for the given entry, model index, or current model."""
     check_budget()
-    chain = _get_model_chain()
-    idx = model_idx if model_idx is not None else _current_model_idx
-    entry = chain[idx]
+    if entry is None:
+        chain = _get_model_chain()
+        entry = chain[model_idx if model_idx is not None else _current_model_idx]
     meter = [_Meter(entry["chat_model"])]
     if entry["provider"] == "anthropic":
-        # Opus 5.5 always thinks; low effort keeps answers fast and cheap.
         return ChatAnthropic(model=entry["chat_model"], max_tokens=max_tokens, effort="low",
                              streaming=streaming, callbacks=meter, max_retries=1)
     if entry["provider"] == "xai":
@@ -537,23 +622,96 @@ def _get_llm(*, streaming: bool = False, model_idx: int | None = None, max_token
     )
 
 
-def _build_chain(vector_store: FAISS, *, streaming: bool = False, model_idx: int | None = None):
-    """Build a RAG chain from *vector_store* using LCEL."""
-    llm = _get_llm(streaming=streaming, model_idx=model_idx)
+def _utility_entry() -> dict | None:
+    """Suggested questions and follow-ups go to the cheapest model (Haiku is ~20x cheaper than Sonnet)."""
+    if os.getenv("ANTHROPIC_API_KEY"):
+        return {"provider": "anthropic", "chat_model": os.getenv("UTILITY_MODEL", "claude-haiku-5-5")}
+    return None
 
-    chain = (
-        RunnablePassthrough.assign(
-            context=RunnableLambda(
-                lambda x: _format_docs(
-                    _retrieve_docs(vector_store, x["question"])
-                )
-            )
-        )
-        | _PROMPT
-        | llm
-        | StrOutputParser()
-    )
-    return chain
+
+# -- Models a user can pick --------------------------------------------------------------------------
+
+_CLAUDE_CHOICES = [("claude-haiku-5-5", "Claude Haiku 5.5", "fastest"),
+                   ("claude-sonnet-5-5", "Claude Sonnet 5.5", "balanced"),
+                   ("claude-opus-5-5", "Claude Opus 5.5", "most thorough")]
+
+
+_WEB_RESULT_TOKENS = 25_000
+
+
+def _web_cents(model: str) -> float:
+    """A typical answer that runs one web search: the fee plus ~22k tokens of results."""
+    pin, _ = PRICES.get(model, _FALLBACK_PRICE)
+    return round(_typical_cents(model) + (WEB_SEARCH_USD + 22_000 * pin / 1_000_000) * 100, 2)
+
+
+def _typical_cents(model: str) -> float:
+    """A typical answer here: ~2,500 tokens in (passages + history), ~350 out."""
+    pin, pout = PRICES.get(model, _FALLBACK_PRICE)
+    return round((2500 * pin + 350 * pout) / 1_000_000 * 100, 2)
+
+
+def get_model_choices() -> list[dict]:
+    out = []
+    if os.getenv("ANTHROPIC_API_KEY"):
+        out += [{"id": m, "provider": "anthropic", "label": label, "note": note, "web": True,
+                 "cents": _typical_cents(m), "web_cents": _web_cents(m)} for m, label, note in _CLAUDE_CHOICES]
+    if os.getenv("XAI_API_KEY"):
+        m = os.getenv("XAI_MODEL", "grok-4.20-0309-non-reasoning")
+        label = "Grok " + m.split("-")[1] if m.startswith("grok-") and "-" in m else m
+        out.append({"id": m, "provider": "xai", "label": label, "note": "no web search", "web": False,
+                    "cents": _typical_cents(m)})
+    return out
+
+
+def default_model() -> str | None:
+    ids = [c["id"] for c in get_model_choices()]
+    want = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+    return want if want in ids else (ids[0] if ids else None)
+
+
+def _reserve_usd(model: str, web: bool) -> float:
+    """Worst case for one answer: ~25k tokens in (capped question, history, passages), the full output cap,
+    and with web search, each search's fee plus its results (measured: ~23k tokens for one search)."""
+    pin, pout = PRICES.get(model, _FALLBACK_PRICE)
+    usd = (25_000 * pin + CLAUDE_MAX_TOKENS * pout) / 1_000_000
+    if web:
+        usd += WEB_MAX_SEARCHES * (WEB_SEARCH_USD + _WEB_RESULT_TOKENS * pin / 1_000_000)
+    return max(CALL_RESERVE_USD, round(usd, 4))
+
+
+# -- Checking the answer in code (free) ----------------------------------------------------------------
+
+_INLINE_QUOTE = re.compile(r"[\"“]([^\"”\n]{20,400})[\"”]")
+
+
+def _quotes(answer: str) -> list[str]:
+    """Blockquotes (consecutive > lines join into one) and long "inline quotes" in the answer."""
+    out, block = [], []
+    for line in answer.split("\n") + [""]:
+        if line.lstrip().startswith(">"):
+            block.append(line.lstrip()[1:].strip())
+        elif block:
+            out.append(" ".join(block))
+            block = []
+    out += _INLINE_QUOTE.findall(_QUOTE_BLOCKS.sub("", answer))
+    return [q for q in out if len(_plain(_MARKER.sub("", q)).split()) >= 4]
+
+
+_QUOTE_BLOCKS = re.compile(r"^\s*>.*$", re.M)
+
+
+def check_answer(answer: str, plain_docs: str, n_passages: int) -> dict:
+    """Which quotes appear word for word in the documents (case, punctuation, markdown and line breaks
+    ignored; '...' splits a quote into parts), and which [n] citations point at a passage that was shown."""
+    found, missing = [], []
+    for q in _quotes(answer):
+        parts = [p for p in re.split(r"\.\.\.|…", _MARKER.sub("", q)) if len(_plain(p).split()) >= 3]
+        ok = bool(parts) and all(f" {_plain(p)} " in f" {plain_docs} " for p in parts)
+        (found if ok else missing).append(q)
+    cites = [int(n) for n in re.findall(r"\[(\d+)\]", answer)]
+    return {"quotes_found": found, "quotes_missing": missing,
+            "citations": len(cites), "bad_citations": sorted({n for n in cites if not 1 <= n <= n_passages})}
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +779,8 @@ def ingest_document(session_id: str, filename: str, content: bytes) -> None:
         session["vector_store"] = FAISS.from_documents(documents, embeddings)
     else:
         session["vector_store"].add_documents(documents)
+    session["keyword"].add(documents)
+    session["plain"] += " " + _plain(text) + " "
 
     _usage["documents_analyzed"] += 1
 
@@ -633,20 +793,13 @@ def _build_sources(retrieved_docs: list[Document], scores: list[float] | None = 
         source_name = doc.metadata.get("source", "Unknown")
         preview = doc.page_content[:SNIPPET_PREVIEW_LENGTH].strip()
         key = (source_name, preview)
-        if key not in seen:
+        if scores or key not in seen:  # with scores, keep one entry per numbered passage so [n] lines up
             seen.add(key)
             src = {"file": source_name, "snippet": preview}
             if scores:
                 src["score"] = scores[i]
             sources.append(src)
     return sources
-
-
-def _retrieve_scored(vector_store: FAISS, question: str) -> tuple[list[Document], list[float]]:
-    """Same top-6 search as the answer chain, plus each passage's cosine similarity. The embeddings are
-    unit-length and FAISS returns squared L2 distance, so cosine = 1 - d/2."""
-    hits = vector_store.similarity_search_with_score(question, k=6)
-    return [d for d, _ in hits], [round(max(0.0, min(1.0, 1 - float(d) / 2)), 3) for _, d in hits]
 
 
 def _plural(n: int, word: str) -> str:
@@ -679,9 +832,10 @@ def chat(session_id: str, question: str) -> dict:
     check_budget()
     check_rate_limit(session_id)
 
-    # Retrieve source documents for citations
-    retrieved_docs = _retrieve_docs(session["vector_store"], question)
-    sources = _build_sources(retrieved_docs)
+    retrieved_docs, scores, _ = _retrieve_scored(session, question)
+    sources = _build_sources(retrieved_docs, scores)
+    prompt_value = _PROMPT.invoke({"context": _format_docs(retrieved_docs), "web": "",
+                                   "question": question, "chat_history": _history(session)})
 
     _use_preferred_model()
     chain_len = len(_get_model_chain())
@@ -691,31 +845,13 @@ def chat(session_id: str, question: str) -> dict:
         idx = _current_model_idx
         model_info = _get_model_chain()[idx]
         try:
-            chain = _build_chain(session["vector_store"], model_idx=idx)
-            answer = chain.invoke(
-                {
-                    "question": question,
-                    "chat_history": session["chat_history"][-MAX_HISTORY_MESSAGES:],
-                }
-            )
-
-            # Persist history
-            session["chat_history"].extend(
-                [HumanMessage(content=question), AIMessage(content=answer)]
-            )
+            answer = (_get_llm(model_idx=idx) | StrOutputParser()).invoke(prompt_value)
+            session["chat_history"].extend([HumanMessage(content=question), AIMessage(content=answer)])
             _usage["questions_answered"] += 1
-
-            return {
-                "answer": answer,
-                "sources": sources,
-                "model": model_info["chat_model"],
-            }
+            return {"answer": answer, "sources": sources, "model": model_info["chat_model"]}
         except Exception as exc:
             if _should_fall_back(exc) and attempt < chain_len - 1:
-                logger.warning(
-                    "%s failed (%s), switching to next model",
-                    model_info["chat_model"], exc,
-                )
+                logger.warning("%s failed (%s), switching to next model", model_info["chat_model"], exc)
                 _advance_model(idx)
                 last_err = exc
                 continue
@@ -724,116 +860,253 @@ def chat(session_id: str, question: str) -> dict:
     raise RuntimeError("The AI service is having trouble right now. Please try again in a minute.") from last_err
 
 
-async def chat_stream(session_id: str, question: str) -> AsyncIterator[dict]:
-    """
-    Streaming variant of ``chat``.  Yields dicts with a ``type`` key:
-      - ``{"type": "step",    "id": "read|search|gather|ask|write|done", "label", "detail", "ms"?, "hits"?}``
-      - ``{"type": "sources", "sources": [...]}``
-      - ``{"type": "token",   "token": "..."}``
-      - ``{"type": "done",    "answer": "...", "model": "..."}``
+_claude_client = None
 
-    Automatically retries with the next model on rate-limit errors.
+
+def _anthropic():
+    global _claude_client
+    if _claude_client is None:
+        from anthropic import AsyncAnthropic
+        _claude_client = AsyncAnthropic(max_retries=1)
+    return _claude_client
+
+
+class _Declined(RuntimeError):
+    pass
+
+
+async def _stream_claude(model: str, system: str, messages: list[dict], web: bool) -> AsyncIterator[dict]:
+    """Stream one Claude answer with the official SDK: text, the thinking summary (shown for free: thinking
+    is billed the same whether or not it is displayed), web searches and their results, web citations, and
+    the exact usage at the end (tokens and search count) for the budget meter."""
+    kwargs = dict(model=model, max_tokens=CLAUDE_MAX_TOKENS, system=system, messages=messages,
+                  thinking={"type": "adaptive", "display": "summarized"}, output_config={"effort": "low"})
+    if web:
+        kwargs["tools"] = [{"type": "web_search_20260318", "name": "web_search", "max_uses": WEB_MAX_SEARCHES}]
+    async with _anthropic().messages.stream(**kwargs) as stream:
+        async for ev in stream:
+            if ev.type == "thinking":
+                yield {"kind": "thinking", "text": ev.thinking}
+            elif ev.type == "text":
+                yield {"kind": "text", "text": ev.text}
+            elif ev.type == "content_block_stop":
+                blk = ev.content_block
+                if blk.type == "server_tool_use" and blk.name == "web_search":
+                    yield {"kind": "search", "query": (blk.input or {}).get("query", "")}
+                elif blk.type == "web_search_tool_result":
+                    if isinstance(blk.content, list):
+                        yield {"kind": "results", "results": [{"title": r.title, "url": r.url} for r in blk.content]}
+                    else:
+                        yield {"kind": "results", "results": [], "error": getattr(blk.content, "error_code", "error")}
+                elif blk.type == "text" and getattr(blk, "citations", None):
+                    urls = [{"url": c.url, "title": c.title} for c in blk.citations
+                            if getattr(c, "type", "") == "web_search_result_location"]
+                    if urls:
+                        yield {"kind": "cited", "sources": urls}
+        final = await stream.get_final_message()
+    u = final.usage
+    tokens_in = (u.input_tokens or 0) + (u.cache_creation_input_tokens or 0) + (u.cache_read_input_tokens or 0)
+    searches = getattr(getattr(u, "server_tool_use", None), "web_search_requests", 0) or 0
+    cost = record_usage(model, tokens_in, u.output_tokens or 0, searches)
+    if final.stop_reason == "refusal":
+        raise _Declined(model)
+    yield {"kind": "final", "input_tokens": tokens_in, "output_tokens": u.output_tokens or 0,
+           "searches": searches, "cost": cost, "truncated": final.stop_reason == "max_tokens"}
+
+
+async def _stream_langchain(entry: dict, prompt_value) -> AsyncIterator[dict]:
+    """Same event shapes for the LangChain models (Grok, and Gemini/OpenAI when configured)."""
+    llm = _get_llm(streaming=True, entry=entry)
+    meter = llm.callbacks[0]
+    async for chunk in llm.astream(prompt_value):
+        if chunk.text:
+            yield {"kind": "text", "text": chunk.text}
+    yield {"kind": "final", "input_tokens": meter.input_tokens, "output_tokens": meter.output_tokens,
+           "searches": 0, "cost": meter.cost, "truncated": False}
+
+
+def _attempts(model: str) -> list[dict]:
+    """The chosen model first, then the configured fallback chain."""
+    choice = next(c for c in get_model_choices() if c["id"] == model)
+    first = {"provider": choice["provider"], "chat_model": choice["id"]}
+    return [first] + [e for e in _get_model_chain() if e["chat_model"] != first["chat_model"]]
+
+
+def _label(model: str) -> str:
+    return next((c["label"] for c in get_model_choices() if c["id"] == model), model)
+
+
+async def chat_stream(session_id: str, question: str, model: str | None = None,
+                      web: bool = False) -> AsyncIterator[dict]:
+    """
+    Streaming answer. Yields dicts with a ``type`` key:
+      - ``{"type": "plan",    "stops": [{"id", "label"}, ...]}``  the train's stops, first
+      - ``{"type": "step",    "id", "label"?, "detail"?, "ms"?, "hits"?, "thought"?, "web_hits"?}``
+      - ``{"type": "sources", "sources": [...]}``
+      - ``{"type": "token",   "token": "..."}`` / ``{"type": "reset"}`` (drop the text so far: switching model)
+      - ``{"type": "done",    "answer", "model", "stats", "check", "web_sources"}``
+    Every step is real work done here, timed here. None of it costs an extra LLM call.
     """
     if session_id not in _sessions:
         raise ValueError(_EXPIRED)
     session = _get_session(session_id)
     if session["vector_store"] is None:
-        raise ValueError(
-            "No documents have been uploaded yet. Please upload a file first."
-        )
-
+        raise ValueError("No documents have been uploaded yet. Please upload a file first.")
     if len(question) > MAX_QUESTION_CHARS:
         raise ValueError(f"Please keep questions under {MAX_QUESTION_CHARS} characters.")
-    check_budget()
+    choices = {c["id"]: c for c in get_model_choices()}
+    model = model or default_model()
+    if model not in choices:
+        raise ValueError("That model isn't available here. Pick one from the list.")
+    web = bool(web and choices[model]["web"])
+    check_budget(_reserve_usd(model, web))
     check_rate_limit(session_id)
 
-    # Every step below is real work done here, timed here: the "train" in the UI shows it as it happens.
-    # None of it costs an extra LLM call.
+    claude = choices[model]["provider"] == "anthropic"
+    stops = [("read", "Read"), ("search", "Search"), ("gather", "Gather"),
+             ("think", "Think" if claude else "Ask")] + ([("web", "Web")] if web else []) + \
+            [("write", "Write"), ("check", "Check"), ("done", "Done")]
+    yield {"type": "plan", "stops": [{"id": i, "label": label} for i, label in stops]}
+
     t0 = time.perf_counter()
-    history = session["chat_history"][-MAX_HISTORY_MESSAGES:]
+    history = _history(session)
     turns = len(history) // 2
-    yield {"type": "step", "id": "read", "label": "Read",
+    yield {"type": "step", "id": "read",
            "detail": f"{_plural(len(question.split()), 'word')}"
                      + (f", plus the last {_plural(turns, 'exchange')} for context" if turns else ", no earlier context")}
 
-    # Step 1: embed the question locally and search this conversation's passages
+    # 1. Search this conversation's passages by meaning and by keywords, on this server
     store = session["vector_store"]
-    files = len(session["file_names"])
-    yield {"type": "step", "id": "search", "label": "Search",
-           "detail": f"Searching {_plural(store.index.ntotal, 'passage')} in {_plural(files, 'document')}"}
+    n_pass, n_files = store.index.ntotal, len(session["file_names"])
+    yield {"type": "step", "id": "search",
+           "detail": f"Searching {_plural(n_pass, 'passage')} in {_plural(n_files, 'document')}"}
     t = time.perf_counter()
-    retrieved_docs, scores = await asyncio.to_thread(_retrieve_scored, store, question)
-    sources = _build_sources(retrieved_docs, scores)
-    yield {"type": "step", "id": "search", "label": "Search", "ms": round((time.perf_counter() - t) * 1000),
-           "detail": f"Searched {_plural(store.index.ntotal, 'passage')} in {_plural(files, 'document')} "
-                     "by meaning, on this server (free)"}
-    yield {"type": "step", "id": "gather", "label": "Gather",
-           "detail": f"Kept the {_plural(len(retrieved_docs), 'closest passage')}", "hits": sources}
+    docs, scores, via = await asyncio.to_thread(_retrieve_scored, session, question)
+    sources = _build_sources(docs, scores)
+    for src, how in zip(sources, via):
+        src["via"] = how
+    yield {"type": "step", "id": "search", "ms": round((time.perf_counter() - t) * 1000),
+           "detail": f"Searched {_plural(n_pass, 'passage')} in {_plural(n_files, 'document')} by meaning "
+                     "and by keywords, on this server (free)"}
+    yield {"type": "step", "id": "gather", "hits": sources,
+           "detail": f"Kept the {len(docs)} best, numbered so the answer can cite them"}
     yield {"type": "sources", "sources": sources}
 
-    # Step 2: Stream the answer (with model fallback)
-    context = _format_docs(retrieved_docs)
-    prompt_value = _PROMPT.invoke({"context": context, "question": question, "chat_history": history})
-    prompt_tokens = sum(len(m.content) for m in prompt_value.to_messages()) // 4  # rough; the real count comes back after
-
-    _use_preferred_model()
-    chain_len = len(_get_model_chain())
+    # 2. Ask the model (chosen one first, then the fallback chain)
+    context = _format_docs(docs)
+    system = _SYSTEM_PROMPT.format(web=_WEB_RULE if web else "", context=context)
+    prompt_value = _PROMPT.invoke({"context": context, "web": "", "question": question, "chat_history": history})
+    msgs = [{"role": "assistant" if isinstance(m, AIMessage) else "user", "content": m.content} for m in history]
+    msgs.append({"role": "user", "content": question})
+    approx_in = (len(system) + sum(len(m["content"]) for m in msgs)) // 4
     last_err = None
+    attempts = _attempts(model)
 
-    for attempt in range(chain_len):
-        idx = _current_model_idx
-        model_info = _get_model_chain()[idx]
-        model = model_info["chat_model"]
-        yield {"type": "step", "id": "ask", "label": "Ask",
-               "detail": f"Sending about {prompt_tokens:,} tokens to {model}"}
-
+    for n, entry in enumerate(attempts):
+        name = entry["chat_model"]
+        is_claude = entry["provider"] == "anthropic"
+        use_web = web and is_claude
+        yield {"type": "step", "id": "think", "detail": f"Sending about {approx_in:,} tokens to {_label(name)}"
+               + (", with web search allowed (up to 2 searches)" if use_web else "")}
+        answer, web_sources, seen_pages, thought, first, final = "", [], [], False, None, None
+        searched = 0
+        t = time.perf_counter()
         try:
-            llm = _get_llm(streaming=True, model_idx=idx)
-            meter = llm.callbacks[0]
-            full_answer = ""
-            t = time.perf_counter()
-            first = None
-            async for chunk in llm.astream(prompt_value):
-                token = chunk.text  # text only; skips Claude's (empty) thinking blocks
-                if token:
+            gen = _stream_claude(name, system, msgs, use_web) if is_claude else _stream_langchain(entry, prompt_value)
+            async for ev in gen:
+                kind = ev["kind"]
+                if kind == "thinking":
+                    thought = True
+                    yield {"type": "step", "id": "think", "thought": ev["text"],
+                           "detail": f"{_label(name)} is thinking"}
+                elif kind == "search":
+                    searched += 1
+                    yield {"type": "step", "id": "web", "detail": f"Searching the web for “{ev['query']}”"}
+                elif kind == "results":
+                    hits = [{"title": r["title"], "url": r["url"]} for r in ev["results"][:5]]
+                    seen_pages += [h for h in hits if h["url"] not in [x["url"] for x in seen_pages]]
+                    yield {"type": "step", "id": "web", "web_hits": hits,
+                           "detail": f"Search {searched}: {_plural(len(ev['results']), 'result')}"
+                                     if not ev.get("error") else f"Search {searched} failed ({ev['error']})"}
+                elif kind == "cited":
+                    marks = []
+                    for src in ev["sources"]:
+                        if src["url"] not in [w["url"] for w in web_sources]:
+                            web_sources.append(src)
+                        mark = f"[W{[w['url'] for w in web_sources].index(src['url']) + 1}]"
+                        if mark not in marks:
+                            marks.append(mark)
+                    token = " " + "".join(marks)
+                    answer += token
+                    yield {"type": "token", "token": token}
+                elif kind == "text":
                     if first is None:
                         first = time.perf_counter() - t
-                        yield {"type": "step", "id": "ask", "label": "Ask", "ms": round(first * 1000),
-                               "detail": f"Sent about {prompt_tokens:,} tokens to {model}; "
-                                         f"first words after {first:.1f} s"}
-                        yield {"type": "step", "id": "write", "label": "Write", "detail": "Writing"}
-                    full_answer += token
-                    yield {"type": "token", "token": token}
-
-            # Success -- persist history
-            session["chat_history"].extend(
-                [HumanMessage(content=question), AIMessage(content=full_answer)]
-            )
-            _usage["questions_answered"] += 1
-
-            total = time.perf_counter() - t0
-            write_ms = round((time.perf_counter() - t - (first or 0)) * 1000)
-            out = meter.output_tokens
-            yield {"type": "step", "id": "write", "label": "Write", "ms": write_ms,
-                   "detail": f"Wrote {_plural(len(full_answer.split()), 'word')}"
-                             + (f" at {out / max(write_ms / 1000, 0.05):.0f} tokens/s" if out else "")}
-            usage = (f"{meter.input_tokens:,} tokens in, {out:,} out, {meter.cost * 100:.2f} cents"
-                     if out else "token count unavailable")
-            yield {"type": "step", "id": "done", "label": "Done", "ms": round(total * 1000),
-                   "detail": f"Answered in {total:.1f} s; {usage}"}
-            yield {"type": "done", "answer": full_answer, "model": model,
-                   "stats": {"ms": round(total * 1000), "cents": round(meter.cost * 100, 3),
-                             "input_tokens": meter.input_tokens, "output_tokens": out}}
-            return
+                        yield {"type": "step", "id": "think", "ms": round(first * 1000),
+                               "detail": (f"{_label(name)} thought it through, then started writing after {first:.1f} s"
+                                          if thought else f"{_label(name)} started writing after {first:.1f} s")}
+                        if use_web and not searched:
+                            yield {"type": "step", "id": "web", "detail": "Not needed: the documents covered it"}
+                        yield {"type": "step", "id": "write", "detail": "Writing"}
+                    answer += ev["text"]
+                    yield {"type": "token", "token": ev["text"]}
+                elif kind == "final":
+                    final = ev
         except Exception as exc:
-            if _should_fall_back(exc) and attempt < chain_len - 1:
-                logger.warning("%s failed (%s), switching to next model", model, exc)
-                _advance_model(idx)
-                last_err = exc
-                yield {"type": "step", "id": "ask", "label": "Ask",
-                       "detail": f"{model} didn't answer, switching to the backup model"}
-                continue
-            raise
+            if answer:
+                yield {"type": "reset"}
+            if isinstance(exc, BudgetExceeded) or n == len(attempts) - 1:
+                if isinstance(exc, _Declined):
+                    raise RuntimeError("The model declined to answer this question.") from exc
+                raise
+            last_err = exc
+            logger.warning("%s failed (%r), switching to next model", name, exc)
+            why = "declined this question" if isinstance(exc, _Declined) else "didn't answer"
+            yield {"type": "step", "id": "think",
+                   "detail": f"{_label(name)} {why}; trying {_label(attempts[n + 1]['chat_model'])}"}
+            continue
+
+        session["chat_history"].extend([HumanMessage(content=question), AIMessage(content=answer)])
+        _usage["questions_answered"] += 1
+
+        write_ms = round((time.perf_counter() - t - (first or 0)) * 1000)
+        out = final["output_tokens"] if final else 0
+        yield {"type": "step", "id": "write", "ms": write_ms,
+               "detail": f"Wrote {_plural(len(answer.split()), 'word')}"
+                         + (" (stopped at the length limit)" if final and final["truncated"] else "")}
+
+        # 3. Check the answer against the documents, in code
+        check = check_answer(answer, session["plain"], len(docs))
+        cited_web = bool(web_sources)
+        if not web_sources and searched:  # no formal citations came back: list the pages it searched
+            web_sources = seen_pages[:5]
+        bits = []
+        nq = len(check["quotes_found"]) + len(check["quotes_missing"])
+        if nq:
+            bits.append(f"{len(check['quotes_found'])} of {_plural(nq, 'quote')} found word for word in your documents"
+                        if check["quotes_missing"] else
+                        f"{'The quote' if nq == 1 else f'All {nq} quotes'} found word for word in your documents")
+        if check["citations"]:
+            bad = len(check["bad_citations"])
+            bits.append(f"{_plural(check['citations'], 'citation')}, " +
+                        ("all pointing at passages shown above" if not bad else f"{bad} pointing at no passage (removed)"))
+        if searched:
+            bits.append(f"{_plural(searched, 'web search', )}, " + (f"{_plural(len(web_sources), 'web source')} cited"
+                        if cited_web else "pages it searched listed under sources"))
+        yield {"type": "step", "id": "check", "ms": 0,
+               "detail": "; ".join(bits) if bits else "No quotes or citations in this answer"}
+
+        total = time.perf_counter() - t0
+        cost = final["cost"] if final else 0.0
+        usage = (f"{final['input_tokens']:,} tokens in, {out:,} out"
+                 + (f", {_plural(final['searches'], 'web search', )}" if final and final["searches"] else "")
+                 + f", {cost * 100:.2f} cents") if out else "token count unavailable"
+        yield {"type": "step", "id": "done", "ms": round(total * 1000),
+               "detail": f"Answered by {_label(name)} in {total:.1f} s; {usage}"}
+        yield {"type": "done", "answer": answer, "model": name, "check": check, "web_sources": web_sources,
+               "stats": {"ms": round(total * 1000), "cents": round(cost * 100, 3), "model": _label(name),
+                         "input_tokens": final["input_tokens"] if final else 0, "output_tokens": out}}
+        return
 
     raise RuntimeError("The AI service is having trouble right now. Please try again in a minute.") from last_err
 
@@ -869,7 +1142,7 @@ def generate_suggestions(session_id: str, count: int = 4) -> list[str]:
     docs = session["vector_store"].similarity_search("summary overview key topics", k=6)
     context = _format_docs(docs)
 
-    llm = _get_llm(streaming=False, max_tokens=600)
+    llm = _get_llm(streaming=False, max_tokens=600, entry=_utility_entry())
     prompt = ChatPromptTemplate.from_messages([
         ("system",
          "You are a helpful assistant. Based on the document excerpts below, "
@@ -904,12 +1177,12 @@ def generate_followups(session_id: str, count: int = 3) -> list[str]:
         return []
 
     last_question = history[-2].content   # HumanMessage
-    last_answer = history[-1].content     # AIMessage
+    last_answer = _MARKER.sub("", history[-1].content)  # AIMessage, without [n] markers
     # Truncate long answers to save tokens
     if len(last_answer) > _FOLLOWUP_MAX_ANSWER_CHARS:
         last_answer = last_answer[:_FOLLOWUP_MAX_ANSWER_CHARS] + "..."
 
-    llm = _get_llm(streaming=False, max_tokens=600)
+    llm = _get_llm(streaming=False, max_tokens=600, entry=_utility_entry())
     prompt = ChatPromptTemplate.from_messages([
         ("system",
          "Based on this Q&A, suggest exactly {count} short follow-up questions "

@@ -144,6 +144,10 @@ function renderMarkdown(text) {
     /^(<(h[1-4]|ul|ol|blockquote)>|\x00CB)/.test(b) ? b : '<p>' + b.replace(/\n/g, '<br>') + '</p>'
   ).join('');
 
+  // Citations: [2] -> passage 2 of this answer, [W1] -> web source 1.
+  html = html.replace(/\[(\d{1,2})\]/g, '<sup class="cite" data-n="$1">$1</sup>');
+  html = html.replace(/\[W(\d{1,2})\]/g, '<sup class="cite cite-web" data-w="$1">W$1</sup>');
+
   html = html.replace(/\x00CB(\d+)\x00/g, function(_m, idx) {
     return codeBlocks[parseInt(idx)];
   });
@@ -276,24 +280,36 @@ function addMessage(role, html, sources) {
   return div;
 }
 
-function buildSourcesSection(sources) {
+function buildSourcesSection(sources, webSources = []) {
   const srcSection = document.createElement("div");
   srcSection.className = "sources-section";
+  const total = sources.length + webSources.length;
 
   const toggleBtn = document.createElement("button");
   toggleBtn.className = "sources-toggle";
-  toggleBtn.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg> ${sources.length} source${sources.length > 1 ? "s" : ""}`;
+  toggleBtn.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg> ${total} source${total > 1 ? "s" : ""}`;
 
   const srcList = document.createElement("ul");
   srcList.className = "sources-list";
 
-  sources.forEach(src => {
+  const VIA = { meaning: "found by meaning", keywords: "found by keywords", both: "found by meaning and keywords" };
+  sources.forEach((src, i) => {
     const li = document.createElement("li");
     li.className = "source-item";
+    li.dataset.n = i + 1;
     const truncated = src.snippet.length >= 150;
+    const meta = [src.score != null ? `${Math.round(src.score * 100)}% match` : "", VIA[src.via] || ""].filter(Boolean).join(", ");
     li.innerHTML = `
-      <div class="source-file">${escapeHtml(src.file)}</div>
-      <div class="source-snippet">${escapeHtml(src.snippet)}${truncated ? "\u2026" : ""}</div>`;
+      <div class="source-file"><span class="source-num">${i + 1}</span>${escapeHtml(src.file)}${meta ? `<span class="source-meta">${meta}</span>` : ""}</div>
+      <div class="source-snippet">${escapeHtml(cleanSnippet(src.snippet))}${truncated ? "\u2026" : ""}</div>`;
+    srcList.appendChild(li);
+  });
+  webSources.forEach((w, i) => {
+    const li = document.createElement("li");
+    li.className = "source-item";
+    li.dataset.w = i + 1;
+    li.innerHTML = `
+      <div class="source-file"><span class="source-num">W${i + 1}</span><a href="${escapeHtml(safeUrl(w.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(w.title || hostOf(w.url))}</a><span class="source-meta">${escapeHtml(hostOf(w.url))}</span></div>`;
     srcList.appendChild(li);
   });
 
@@ -305,6 +321,71 @@ function buildSourcesSection(sources) {
   srcSection.appendChild(toggleBtn);
   srcSection.appendChild(srcList);
   return srcSection;
+}
+
+function cleanSnippet(text) {
+  return text.replace(/[#*_`>|-]{2,}|[#*`>|]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function safeUrl(url) {
+  return /^https?:\/\//i.test(url || "") ? url : "#";
+}
+
+function hostOf(url) {
+  try { return new URL(url).hostname.replace(/^www\./, ""); } catch (_) { return ""; }
+}
+
+/* After an answer: make citations clickable and say, under each quote, whether code found it in the documents. */
+function wireAnswer(content, bubble, sources, webSources, check) {
+  const openSources = n => {
+    const list = content.querySelector(".sources-list");
+    const btn = content.querySelector(".sources-toggle");
+    if (!list) return;
+    if (!list.classList.contains("show")) { list.classList.add("show"); btn.classList.add("open"); }
+    const item = list.querySelector(n);
+    if (item) {
+      item.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      item.classList.remove("flash"); void item.offsetWidth; item.classList.add("flash");
+    }
+  };
+  bubble.querySelectorAll("sup.cite[data-n]").forEach(sup => {
+    const src = sources[parseInt(sup.dataset.n, 10) - 1];
+    if (!src) { sup.remove(); return; }  // pointed at no passage
+    sup.title = `${src.file}: ${src.snippet}`;
+    sup.tabIndex = 0;
+    sup.setAttribute("role", "button");
+    const go = () => openSources(`[data-n="${sup.dataset.n}"]`);
+    sup.addEventListener("click", go);
+    sup.addEventListener("keydown", e => { if (e.key === "Enter") go(); });
+  });
+  bubble.querySelectorAll("sup.cite[data-w]").forEach(sup => {
+    const w = webSources[parseInt(sup.dataset.w, 10) - 1];
+    if (!w) { sup.remove(); return; }
+    const a = document.createElement("a");
+    a.href = safeUrl(w.url); a.target = "_blank"; a.rel = "noopener noreferrer";
+    a.title = w.title || w.url; a.textContent = sup.textContent;
+    sup.textContent = ""; sup.appendChild(a);
+  });
+  if (!check) return;
+  const words = t => (t.toLowerCase().replace(/\[w?\d+\]/g, " ").match(/[a-z0-9$%]+/g) || []).join(" ");
+  const found = (check.quotes_found || []).map(words);
+  const missing = (check.quotes_missing || []).map(words);
+  bubble.querySelectorAll("blockquote").forEach(bq => {
+    const clone = bq.cloneNode(true);
+    clone.querySelectorAll("sup").forEach(x => x.remove());
+    const t = words(clone.textContent);
+    if (!t) return;
+    const note = document.createElement("span");
+    if (missing.some(m => m.includes(t))) {
+      note.className = "quote-note miss";
+      note.textContent = webSources.length ? "Not in your documents word for word (may be from the web, or a paraphrase)"
+                                           : "Not found word for word in your documents: treat it as a paraphrase";
+    } else if (found.some(f => f.includes(t))) {
+      note.className = "quote-note ok";
+      note.textContent = "Found word for word in your documents";
+    } else return;
+    bq.appendChild(note);
+  });
 }
 
 function escapeHtml(text) {
@@ -346,21 +427,24 @@ function addStreamingMessage() {
 
 /* -- The train: each answer's real steps, shown as stops on a line ------------- */
 
-const TRIP_STOPS = ["read", "search", "gather", "ask", "write", "done"];
-const TRIP_NAMES = { read: "Read", search: "Search", gather: "Gather", ask: "Ask", write: "Write", done: "Done" };
-
 function buildTrip() {
   const trip = document.createElement("div");
   trip.className = "trip";
-  trip.style.setProperty("--n", TRIP_STOPS.length);
-  trip.innerHTML = `
-    <div class="trip-track" aria-hidden="true">
+  trip.innerHTML = `<div class="trip-track" aria-hidden="true"></div><ol class="trip-log" aria-live="polite"></ol>`;
+  return trip;
+}
+
+/* The server sends the stops first (they depend on the model and on web search). */
+function planTrip(trip, stops) {
+  trip.stops = stops.map(s => s.id);
+  trip.names = Object.fromEntries(stops.map(s => [s.id, s.label]));
+  trip.at = 0;
+  trip.style.setProperty("--n", stops.length);
+  trip.style.setProperty("--at", 0);
+  trip.querySelector(".trip-track").innerHTML = `
       <span class="trip-rail"><span class="trip-rail-fill"></span></span>
       <span class="trip-train"></span>
-      ${TRIP_STOPS.map(id => `<span class="trip-stop" data-stop="${id}"><span class="trip-dot"></span><span class="trip-name">${TRIP_NAMES[id]}</span></span>`).join("")}
-    </div>
-    <ol class="trip-log" aria-live="polite"></ol>`;
-  return trip;
+      ${stops.map(s => `<span class="trip-stop" data-stop="${escapeHtml(s.id)}"><span class="trip-dot"></span><span class="trip-name">${escapeHtml(s.label)}</span></span>`).join("")}`;
 }
 
 function formatMs(ms) {
@@ -368,12 +452,17 @@ function formatMs(ms) {
 }
 
 function updateTrip(trip, step) {
-  const at = TRIP_STOPS.indexOf(step.id);
-  if (at < 0) return;
+  if (!trip.stops) return;
+  const idx = trip.stops.indexOf(step.id);
+  if (idx < 0) return;
+  // The train only moves forward (the model can think again after a web search).
+  const at = Math.max(trip.at, idx);
+  trip.at = at;
   trip.style.setProperty("--at", at);
+  const last = trip.stops.length - 1;
   trip.querySelectorAll(".trip-stop").forEach((el, i) => {
-    el.classList.toggle("passed", i < at || (i === at && step.id === "done"));
-    el.classList.toggle("here", i === at && step.id !== "done");
+    el.classList.toggle("passed", i < at || (i === at && at === last));
+    el.classList.toggle("here", i === at && at !== last);
   });
 
   const log = trip.querySelector(".trip-log");
@@ -385,12 +474,38 @@ function updateTrip(trip, step) {
     row.innerHTML = `<span class="trip-log-name"></span><span class="trip-log-detail"></span><span class="trip-log-ms"></span>`;
     log.appendChild(row);
   }
-  row.querySelector(".trip-log-name").textContent = step.label || TRIP_NAMES[step.id];
-  row.querySelector(".trip-log-detail").textContent = step.detail || "";
-  row.querySelector(".trip-log-ms").textContent = step.ms != null ? formatMs(step.ms) : "";
+  row.querySelector(".trip-log-name").textContent = trip.names[step.id] || step.id;
+  if (step.detail) row.querySelector(".trip-log-detail").textContent = step.detail;
+  if (step.ms != null) row.querySelector(".trip-log-ms").textContent = step.ms > 0 ? formatMs(step.ms) : "";
   if (step.ms != null || step.id === "done") row.classList.add("passed");
 
-  if (step.hits && step.hits.length && !row.querySelector(".trip-hits")) {
+  // The model's own summary of its thinking, as it arrives.
+  if (step.thought) {
+    let box = row.querySelector(".trip-thought");
+    if (!box) {
+      box = document.createElement("div");
+      box.className = "trip-thought";
+      row.appendChild(box);
+    }
+    box.textContent += step.thought;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // Web results: titles and sites, as links.
+  if (step.web_hits && step.web_hits.length) {
+    const list = document.createElement("ul");
+    list.className = "trip-hits trip-web";
+    step.web_hits.forEach((h, i) => {
+      const li = document.createElement("li");
+      li.style.animationDelay = `${i * 90}ms`;
+      li.innerHTML = `<span class="trip-hit-site">${escapeHtml(hostOf(h.url))}</span>
+        <a class="trip-hit-text" href="${escapeHtml(safeUrl(h.url))}" target="_blank" rel="noopener noreferrer">${escapeHtml(h.title || h.url)}</a>`;
+      list.appendChild(li);
+    });
+    row.appendChild(list);
+  }
+
+  if (step.hits && step.hits.length && !row.querySelector(".trip-hits:not(.trip-web)")) {
     const hits = document.createElement("ul");
     hits.className = "trip-hits";
     if (new Set(step.hits.map(h => h.file)).size === 1) hits.classList.add("one-file");
@@ -398,10 +513,11 @@ function updateTrip(trip, step) {
       const pct = Math.round((h.score || 0) * 100);
       const li = document.createElement("li");
       li.style.animationDelay = `${i * 90}ms`;
+      const via = h.via === "keywords" ? " (keywords)" : h.via === "both" ? " (meaning + keywords)" : "";
       li.innerHTML = `
-        <span class="trip-hit-bar" title="How close this passage is in meaning to your question"><span style="width:${pct}%"></span></span>
+        <span class="trip-hit-bar" title="How close this passage is in meaning to your question${via}"><span style="width:${pct}%"></span></span>
         <span class="trip-hit-score">${pct}%</span>
-        <span class="trip-hit-text"><b>${escapeHtml(h.file)}</b> ${escapeHtml(h.snippet.replace(/[#*_`>|-]{2,}|[#*`>|]/g, " ").replace(/\s+/g, " ").trim())}</span>`;
+        <span class="trip-hit-text"><span class="trip-hit-n">${i + 1}</span><b>${escapeHtml(h.file)}</b> ${escapeHtml(cleanSnippet(h.snippet))}</span>`;
       hits.appendChild(li);
     });
     row.appendChild(hits);
@@ -417,6 +533,7 @@ function foldTrip(trip, stats) {
   btn.className = "trip-summary";
   btn.setAttribute("aria-expanded", "false");
   const bits = ["How this answer was found"];
+  if (stats && stats.model) bits.push(stats.model);
   if (stats && stats.ms) bits.push(formatMs(stats.ms));
   if (stats && stats.cents) bits.push(`${stats.cents.toFixed(2)} cents`);
   btn.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 6 15 12 9 18"/></svg> ${escapeHtml(bits.join(" \u00b7 "))}`;
@@ -428,7 +545,7 @@ function foldTrip(trip, stats) {
   trip.prepend(btn);
 }
 
-function finishStreamingMessage(content, fullText, sources, stats) {
+function finishStreamingMessage(content, fullText, sources, stats, done = {}) {
   // Scope to this message: earlier answers must never be touched.
   const bubble = content.querySelector(".streaming-bubble");
   const pipeline = content.querySelector(".trip");
@@ -447,12 +564,14 @@ function finishStreamingMessage(content, fullText, sources, stats) {
   time.textContent = getTimestamp();
   content.appendChild(time);
 
-  if (sources && sources.length > 0) {
-    content.appendChild(buildSourcesSection(sources));
+  const webSources = done.web_sources || [];
+  if ((sources && sources.length > 0) || webSources.length) {
+    content.appendChild(buildSourcesSection(sources || [], webSources));
   }
+  if (bubble) wireAnswer(content, bubble, sources || [], webSources, done.check);
 
-  // Copy button
-  addCopyBtnToMessage(content, () => bubble ? bubble.textContent : fullText);
+  // Copy button: the answer without the little citation numbers
+  addCopyBtnToMessage(content, () => fullText.replace(/\s?\[W?\d+\]/g, ""));
 
   content.parentElement.removeAttribute("id");
   if (bubble) bubble.removeAttribute("id");
@@ -705,6 +824,7 @@ async function initSession() {
       const pData = await pRes.json();
       activeProvider = pData.provider;
       updateProviderBadge();
+      fillModelPicker(pData.choices, pData.default);
     }
   } catch (_) { /* cosmetic */ }
 }
@@ -729,6 +849,42 @@ async function refreshBudget() {
 function updateProviderBadge() {
   // Provider badge removed -- technology details belong in README, not the product UI
 }
+
+/* -- Model picker and web search ---------------------------------------------- */
+const modelSelect = document.getElementById("modelSelect");
+const webToggle = document.getElementById("webToggle");
+const webOpt = document.getElementById("webOpt");
+const webCost = document.getElementById("webCost");
+let modelChoices = [];
+
+function formatCents(c) {
+  return c < 0.1 ? "<0.1\u00a2" : c < 0.95 ? `~${c.toFixed(1)}\u00a2` : `~${Math.round(c)}\u00a2`;
+}
+
+function fillModelPicker(choices, def) {
+  modelChoices = choices || [];
+  if (!modelChoices.length) { modelSelect.closest(".composer-opt").hidden = true; webOpt.hidden = true; return; }
+  const saved = localStorage.getItem("qs-model");
+  modelSelect.innerHTML = modelChoices.map(c =>
+    `<option value="${escapeHtml(c.id)}" title="${escapeHtml(c.label)}: ${escapeHtml(c.note)}, ${formatCents(c.cents)} for a typical answer">${escapeHtml(c.label)} \u00b7 ${escapeHtml(c.note)} \u00b7 ${formatCents(c.cents)}</option>`).join("");
+  modelSelect.value = modelChoices.some(c => c.id === saved) ? saved : (def || modelChoices[0].id);
+  webToggle.checked = localStorage.getItem("qs-web") === "1";
+  syncWebToggle();
+}
+
+function syncWebToggle() {
+  const c = modelChoices.find(x => x.id === modelSelect.value);
+  const can = !!(c && c.web);
+  webToggle.disabled = !can;
+  webOpt.classList.toggle("off", !can);
+  webOpt.title = can
+    ? `Lets ${c.label} search the web when your documents don't cover a question (at most 2 searches). Search results are long, so an answer that searches costs ${formatCents(c.web_cents)} instead of ${formatCents(c.cents)}.`
+    : `${c ? c.label : "This model"} can't search the web here. Pick a Claude model to use web search.`;
+  webCost.textContent = can ? ` (${formatCents(c.web_cents)} when it searches)` : "";
+}
+
+modelSelect.addEventListener("change", () => { localStorage.setItem("qs-model", modelSelect.value); syncWebToggle(); });
+webToggle.addEventListener("change", () => localStorage.setItem("qs-web", webToggle.checked ? "1" : "0"));
 
 async function resetSession() {
   pendingFiles = [];
@@ -879,7 +1035,7 @@ async function sendQuestion(question) {
     const res = await fetch(`/api/chat/${sessionId}/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, model: modelSelect.value || null, web: webToggle.checked && !webToggle.disabled }),
     });
 
     if (!res.ok) {
@@ -910,8 +1066,18 @@ async function sendQuestion(question) {
         try { event = JSON.parse(jsonStr); } catch { continue; }
 
         switch (event.type) {
+          case "plan":
+            planTrip(pipeline, event.stops || []);
+            break;
+
           case "step":
             updateTrip(pipeline, event);
+            break;
+
+          case "reset":  // the model is being switched: drop its partial text
+            fullText = "";
+            wordsShown = 0;
+            scheduleRender();
             break;
 
           case "sources":
@@ -926,7 +1092,7 @@ async function sendQuestion(question) {
 
           case "done":
             streamDone = true;
-            finishStreamingMessage(content, fullText, sources, event.stats);
+            finishStreamingMessage(content, fullText, sources, event.stats, event);
             break;
 
           case "error":
