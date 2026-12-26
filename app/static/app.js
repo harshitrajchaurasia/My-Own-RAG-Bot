@@ -328,10 +328,7 @@ function addStreamingMessage() {
   const content = document.createElement("div");
   content.className = "msg-content";
 
-  // Pipeline status indicator
-  const pipeline = document.createElement("div");
-  pipeline.className = "pipeline-status";
-  pipeline.id = "pipelineStatus";
+  const pipeline = buildTrip();
 
   const bubble = document.createElement("div");
   bubble.className = "bubble streaming-bubble";
@@ -347,25 +344,94 @@ function addStreamingMessage() {
   return { div, content, bubble, pipeline };
 }
 
-function updatePipelineStatus(pipeline, message) {
-  const step = document.createElement("div");
-  step.className = "pipeline-step";
-  step.innerHTML = `<span class="pipeline-dot"></span> ${escapeHtml(message)}`;
-  pipeline.appendChild(step);
+/* -- The train: each answer's real steps, shown as stops on a line ------------- */
 
-  // Animate previous steps to "completed"
-  const steps = pipeline.querySelectorAll(".pipeline-step");
-  steps.forEach((s, i) => {
-    if (i < steps.length - 1) s.classList.add("done");
+const TRIP_STOPS = ["read", "search", "gather", "ask", "write", "done"];
+const TRIP_NAMES = { read: "Read", search: "Search", gather: "Gather", ask: "Ask", write: "Write", done: "Done" };
+
+function buildTrip() {
+  const trip = document.createElement("div");
+  trip.className = "trip";
+  trip.style.setProperty("--n", TRIP_STOPS.length);
+  trip.innerHTML = `
+    <div class="trip-track" aria-hidden="true">
+      <span class="trip-rail"><span class="trip-rail-fill"></span></span>
+      <span class="trip-train"></span>
+      ${TRIP_STOPS.map(id => `<span class="trip-stop" data-stop="${id}"><span class="trip-dot"></span><span class="trip-name">${TRIP_NAMES[id]}</span></span>`).join("")}
+    </div>
+    <ol class="trip-log" aria-live="polite"></ol>`;
+  return trip;
+}
+
+function formatMs(ms) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+}
+
+function updateTrip(trip, step) {
+  const at = TRIP_STOPS.indexOf(step.id);
+  if (at < 0) return;
+  trip.style.setProperty("--at", at);
+  trip.querySelectorAll(".trip-stop").forEach((el, i) => {
+    el.classList.toggle("passed", i < at || (i === at && step.id === "done"));
+    el.classList.toggle("here", i === at && step.id !== "done");
   });
 
+  const log = trip.querySelector(".trip-log");
+  let row = log.querySelector(`[data-stop="${step.id}"]`);
+  if (!row) {
+    log.querySelectorAll("li").forEach(li => li.classList.add("passed"));
+    row = document.createElement("li");
+    row.dataset.stop = step.id;
+    row.innerHTML = `<span class="trip-log-name"></span><span class="trip-log-detail"></span><span class="trip-log-ms"></span>`;
+    log.appendChild(row);
+  }
+  row.querySelector(".trip-log-name").textContent = step.label || TRIP_NAMES[step.id];
+  row.querySelector(".trip-log-detail").textContent = step.detail || "";
+  row.querySelector(".trip-log-ms").textContent = step.ms != null ? formatMs(step.ms) : "";
+  if (step.ms != null || step.id === "done") row.classList.add("passed");
+
+  if (step.hits && step.hits.length && !row.querySelector(".trip-hits")) {
+    const hits = document.createElement("ul");
+    hits.className = "trip-hits";
+    if (new Set(step.hits.map(h => h.file)).size === 1) hits.classList.add("one-file");
+    step.hits.forEach((h, i) => {
+      const pct = Math.round((h.score || 0) * 100);
+      const li = document.createElement("li");
+      li.style.animationDelay = `${i * 90}ms`;
+      li.innerHTML = `
+        <span class="trip-hit-bar" title="How close this passage is in meaning to your question"><span style="width:${pct}%"></span></span>
+        <span class="trip-hit-score">${pct}%</span>
+        <span class="trip-hit-text"><b>${escapeHtml(h.file)}</b> ${escapeHtml(h.snippet.replace(/[#*_`>|-]{2,}|[#*`>|]/g, " ").replace(/\s+/g, " ").trim())}</span>`;
+      hits.appendChild(li);
+    });
+    row.appendChild(hits);
+  }
   messages.scrollTop = messages.scrollHeight;
 }
 
-function finishStreamingMessage(content, fullText, sources) {
+/* Fold the finished trip into one line the reader can open again. */
+function foldTrip(trip, stats) {
+  if (!trip.querySelector(".trip-log li")) { trip.remove(); return; }
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "trip-summary";
+  btn.setAttribute("aria-expanded", "false");
+  const bits = ["How this answer was found"];
+  if (stats && stats.ms) bits.push(formatMs(stats.ms));
+  if (stats && stats.cents) bits.push(`${stats.cents.toFixed(2)} cents`);
+  btn.innerHTML = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 6 15 12 9 18"/></svg> ${escapeHtml(bits.join(" \u00b7 "))}`;
+  btn.addEventListener("click", () => {
+    const open = trip.classList.toggle("open");
+    btn.setAttribute("aria-expanded", String(open));
+  });
+  trip.classList.add("folded");
+  trip.prepend(btn);
+}
+
+function finishStreamingMessage(content, fullText, sources, stats) {
   // Scope to this message: earlier answers must never be touched.
   const bubble = content.querySelector(".streaming-bubble");
-  const pipeline = content.querySelector(".pipeline-status");
+  const pipeline = content.querySelector(".trip");
 
   if (bubble) {
     bubble.classList.remove("streaming-bubble");
@@ -373,11 +439,7 @@ function finishStreamingMessage(content, fullText, sources) {
     addCopyBtnToCodeBlocks(bubble);
   }
 
-  if (pipeline) {
-    // Mark all steps done and fade out
-    pipeline.querySelectorAll(".pipeline-step").forEach(s => s.classList.add("done"));
-    pipeline.classList.add("finished");
-  }
+  if (pipeline) foldTrip(pipeline, stats);
 
   // Timestamp
   const time = document.createElement("div");
@@ -394,7 +456,6 @@ function finishStreamingMessage(content, fullText, sources) {
 
   content.parentElement.removeAttribute("id");
   if (bubble) bubble.removeAttribute("id");
-  if (pipeline) pipeline.removeAttribute("id");
 
   messages.scrollTop = messages.scrollHeight;
 
@@ -792,6 +853,16 @@ async function sendQuestion(question) {
   let renderPending = false;
   let streamDone = false;
 
+  // Live word count on the Write stop, counted here in the browser.
+  let wordsShown = 0;
+  function liveWords() {
+    const n = (fullText.match(/\S+/g) || []).length;
+    if (n - wordsShown < 3) return;
+    wordsShown = n;
+    const d = pipeline.querySelector('.trip-log [data-stop="write"] .trip-log-detail');
+    if (d) d.textContent = `Writing, ${n} words so far`;
+  }
+
   function scheduleRender() {
     if (renderPending) return;
     renderPending = true;
@@ -839,8 +910,8 @@ async function sendQuestion(question) {
         try { event = JSON.parse(jsonStr); } catch { continue; }
 
         switch (event.type) {
-          case "status":
-            updatePipelineStatus(pipeline, event.message);
+          case "step":
+            updateTrip(pipeline, event);
             break;
 
           case "sources":
@@ -850,11 +921,12 @@ async function sendQuestion(question) {
           case "token":
             fullText += event.token;
             scheduleRender();
+            liveWords();
             break;
 
           case "done":
             streamDone = true;
-            finishStreamingMessage(content, fullText, sources);
+            finishStreamingMessage(content, fullText, sources, event.stats);
             break;
 
           case "error":

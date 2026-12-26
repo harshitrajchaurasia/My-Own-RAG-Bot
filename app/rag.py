@@ -16,6 +16,7 @@ document costs nothing. Every LLM call is metered against ``BUDGET_USD``.
 Uses the modern LangChain LCEL approach (langchain >=1.x compatible).
 """
 
+import asyncio
 import io
 import json
 import logging
@@ -273,13 +274,18 @@ class _Meter(BaseCallbackHandler):
 
     def __init__(self, model: str):
         self.model = model
+        self.input_tokens = self.output_tokens = 0
+        self.cost = 0.0
 
     def on_llm_end(self, response, **kwargs):
         for gens in response.generations:
             for g in gens:
                 usage = getattr(getattr(g, "message", None), "usage_metadata", None)
                 if usage:
-                    record_usage(self.model, usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+                    i, o = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
+                    self.input_tokens += i
+                    self.output_tokens += o
+                    self.cost += record_usage(self.model, i, o)
 
 
 # ---------------------------------------------------------------------------
@@ -619,18 +625,32 @@ def ingest_document(session_id: str, filename: str, content: bytes) -> None:
     _usage["documents_analyzed"] += 1
 
 
-def _build_sources(retrieved_docs: list[Document]) -> list[dict]:
-    """Deduplicate and format source references from retrieved docs."""
+def _build_sources(retrieved_docs: list[Document], scores: list[float] | None = None) -> list[dict]:
+    """Deduplicate and format source references from retrieved docs (with match scores when given)."""
     sources = []
     seen = set()
-    for doc in retrieved_docs:
+    for i, doc in enumerate(retrieved_docs):
         source_name = doc.metadata.get("source", "Unknown")
         preview = doc.page_content[:SNIPPET_PREVIEW_LENGTH].strip()
         key = (source_name, preview)
         if key not in seen:
             seen.add(key)
-            sources.append({"file": source_name, "snippet": preview})
+            src = {"file": source_name, "snippet": preview}
+            if scores:
+                src["score"] = scores[i]
+            sources.append(src)
     return sources
+
+
+def _retrieve_scored(vector_store: FAISS, question: str) -> tuple[list[Document], list[float]]:
+    """Same top-6 search as the answer chain, plus each passage's cosine similarity. The embeddings are
+    unit-length and FAISS returns squared L2 distance, so cosine = 1 - d/2."""
+    hits = vector_store.similarity_search_with_score(question, k=6)
+    return [d for d, _ in hits], [round(max(0.0, min(1.0, 1 - float(d) / 2)), 3) for _, d in hits]
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
 
 
 _EXPIRED = (
@@ -707,7 +727,7 @@ def chat(session_id: str, question: str) -> dict:
 async def chat_stream(session_id: str, question: str) -> AsyncIterator[dict]:
     """
     Streaming variant of ``chat``.  Yields dicts with a ``type`` key:
-      - ``{"type": "status",  "message": "..."}``
+      - ``{"type": "step",    "id": "read|search|gather|ask|write|done", "label", "detail", "ms"?, "hits"?}``
       - ``{"type": "sources", "sources": [...]}``
       - ``{"type": "token",   "token": "..."}``
       - ``{"type": "done",    "answer": "...", "model": "..."}``
@@ -727,22 +747,34 @@ async def chat_stream(session_id: str, question: str) -> AsyncIterator[dict]:
     check_budget()
     check_rate_limit(session_id)
 
-    # Step 1: Retrieve
-    yield {"type": "status", "message": "Searching documents..."}
-    retrieved_docs = _retrieve_docs(session["vector_store"], question)
-    sources = _build_sources(retrieved_docs)
-    yield {"type": "status", "message": f"Found {len(retrieved_docs)} relevant sections"}
+    # Every step below is real work done here, timed here: the "train" in the UI shows it as it happens.
+    # None of it costs an extra LLM call.
+    t0 = time.perf_counter()
+    history = session["chat_history"][-MAX_HISTORY_MESSAGES:]
+    turns = len(history) // 2
+    yield {"type": "step", "id": "read", "label": "Read",
+           "detail": f"{_plural(len(question.split()), 'word')}"
+                     + (f", plus the last {_plural(turns, 'exchange')} for context" if turns else ", no earlier context")}
+
+    # Step 1: embed the question locally and search this conversation's passages
+    store = session["vector_store"]
+    files = len(session["file_names"])
+    yield {"type": "step", "id": "search", "label": "Search",
+           "detail": f"Searching {_plural(store.index.ntotal, 'passage')} in {_plural(files, 'document')}"}
+    t = time.perf_counter()
+    retrieved_docs, scores = await asyncio.to_thread(_retrieve_scored, store, question)
+    sources = _build_sources(retrieved_docs, scores)
+    yield {"type": "step", "id": "search", "label": "Search", "ms": round((time.perf_counter() - t) * 1000),
+           "detail": f"Searched {_plural(store.index.ntotal, 'passage')} in {_plural(files, 'document')} "
+                     "by meaning, on this server (free)"}
+    yield {"type": "step", "id": "gather", "label": "Gather",
+           "detail": f"Kept the {_plural(len(retrieved_docs), 'closest passage')}", "hits": sources}
     yield {"type": "sources", "sources": sources}
 
     # Step 2: Stream the answer (with model fallback)
     context = _format_docs(retrieved_docs)
-    prompt_value = _PROMPT.invoke(
-        {
-            "context": context,
-            "question": question,
-            "chat_history": session["chat_history"][-MAX_HISTORY_MESSAGES:],
-        }
-    )
+    prompt_value = _PROMPT.invoke({"context": context, "question": question, "chat_history": history})
+    prompt_tokens = sum(len(m.content) for m in prompt_value.to_messages()) // 4  # rough; the real count comes back after
 
     _use_preferred_model()
     chain_len = len(_get_model_chain())
@@ -751,14 +783,25 @@ async def chat_stream(session_id: str, question: str) -> AsyncIterator[dict]:
     for attempt in range(chain_len):
         idx = _current_model_idx
         model_info = _get_model_chain()[idx]
-        yield {"type": "status", "message": f"Using {model_info['chat_model']}..."}
+        model = model_info["chat_model"]
+        yield {"type": "step", "id": "ask", "label": "Ask",
+               "detail": f"Sending about {prompt_tokens:,} tokens to {model}"}
 
         try:
             llm = _get_llm(streaming=True, model_idx=idx)
+            meter = llm.callbacks[0]
             full_answer = ""
+            t = time.perf_counter()
+            first = None
             async for chunk in llm.astream(prompt_value):
                 token = chunk.text  # text only; skips Claude's (empty) thinking blocks
                 if token:
+                    if first is None:
+                        first = time.perf_counter() - t
+                        yield {"type": "step", "id": "ask", "label": "Ask", "ms": round(first * 1000),
+                               "detail": f"Sent about {prompt_tokens:,} tokens to {model}; "
+                                         f"first words after {first:.1f} s"}
+                        yield {"type": "step", "id": "write", "label": "Write", "detail": "Writing"}
                     full_answer += token
                     yield {"type": "token", "token": token}
 
@@ -768,20 +811,27 @@ async def chat_stream(session_id: str, question: str) -> AsyncIterator[dict]:
             )
             _usage["questions_answered"] += 1
 
-            yield {"type": "done", "answer": full_answer, "model": model_info["chat_model"]}
+            total = time.perf_counter() - t0
+            write_ms = round((time.perf_counter() - t - (first or 0)) * 1000)
+            out = meter.output_tokens
+            yield {"type": "step", "id": "write", "label": "Write", "ms": write_ms,
+                   "detail": f"Wrote {_plural(len(full_answer.split()), 'word')}"
+                             + (f" at {out / max(write_ms / 1000, 0.05):.0f} tokens/s" if out else "")}
+            usage = (f"{meter.input_tokens:,} tokens in, {out:,} out, {meter.cost * 100:.2f} cents"
+                     if out else "token count unavailable")
+            yield {"type": "step", "id": "done", "label": "Done", "ms": round(total * 1000),
+                   "detail": f"Answered in {total:.1f} s; {usage}"}
+            yield {"type": "done", "answer": full_answer, "model": model,
+                   "stats": {"ms": round(total * 1000), "cents": round(meter.cost * 100, 3),
+                             "input_tokens": meter.input_tokens, "output_tokens": out}}
             return
         except Exception as exc:
             if _should_fall_back(exc) and attempt < chain_len - 1:
-                logger.warning(
-                    "%s failed (%s), switching to next model",
-                    model_info["chat_model"], exc,
-                )
+                logger.warning("%s failed (%s), switching to next model", model, exc)
                 _advance_model(idx)
                 last_err = exc
-                yield {
-                    "type": "status",
-                    "message": f"{model_info['chat_model']} unavailable, trying next model...",
-                }
+                yield {"type": "step", "id": "ask", "label": "Ask",
+                       "detail": f"{model} didn't answer, switching to the backup model"}
                 continue
             raise
 

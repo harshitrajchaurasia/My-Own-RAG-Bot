@@ -953,56 +953,164 @@ body {
   50% { opacity: 0; }
 }
 
-/* -- Pipeline status indicators ------------------------------------------- */
-.pipeline-status {
+/* -- The train: each answer's real steps as stops on a line -------------- */
+.trip {
+  --at: 0;
+  margin-bottom: 0.55rem;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.trip-track {
+  position: relative;
+  display: flex;
+  padding-top: 2px;
+  margin-bottom: 0.45rem;
+}
+
+/* Stops share the width equally, so stop i sits at (i + 0.5) / n. */
+.trip-rail {
+  position: absolute;
+  top: 6px;
+  left: calc(50% / var(--n));
+  right: calc(50% / var(--n));
+  height: 2px;
+  background: var(--border-hover);
+  border-radius: 1px;
+}
+.trip-rail-fill {
+  display: block;
+  height: 100%;
+  width: calc(100% * var(--at) / (var(--n) - 1));
+  background: var(--accent);
+  border-radius: 1px;
+  transition: width 0.6s cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+.trip-train {
+  position: absolute;
+  top: 2px;
+  left: calc(100% * (var(--at) + 0.5) / var(--n));
+  width: 18px;
+  height: 10px;
+  margin-left: -9px;
+  border-radius: 5px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-subtle);
+  z-index: 2;
+  transition: left 0.6s cubic-bezier(0.65, 0, 0.35, 1);
+  animation: tripIdle 1.4s ease-in-out infinite;
+}
+@keyframes tripIdle {
+  0%, 100% { box-shadow: 0 0 0 3px var(--accent-subtle); }
+  50% { box-shadow: 0 0 0 6px var(--accent-subtle); }
+}
+
+.trip-stop {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.3rem;
+  min-width: 0;
+}
+.trip-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 2px;
+  border-radius: 50%;
+  background: var(--bg);
+  border: 2px solid var(--border-hover);
+  z-index: 1;
+  transition: border-color 0.3s ease, background 0.3s ease;
+}
+.trip-stop.passed .trip-dot { border-color: var(--accent); background: var(--accent); }
+.trip-name {
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  transition: color 0.3s ease;
+}
+.trip-stop.here .trip-name { color: var(--text); }
+.trip-stop.passed .trip-name { color: var(--text-secondary); }
+
+.trip-log {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: flex;
   flex-direction: column;
   gap: 0.2rem;
-  margin-bottom: 0.4rem;
-  overflow: hidden;
-  max-height: 300px;
-  transition: max-height 0.35s ease, opacity 0.35s ease, margin 0.35s ease;
 }
-
-.pipeline-status.finished {
-  max-height: 0;
-  opacity: 0;
-  margin-bottom: 0;
-}
-
-.pipeline-step {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  font-size: 0.78rem;
-  color: var(--text-muted);
-  font-weight: 500;
-  padding: 0.15rem 0;
+.trip-log > li {
+  display: grid;
+  grid-template-columns: 3.6rem 1fr auto;
+  gap: 0.5rem;
+  align-items: baseline;
   animation: fadeSlide 0.25s ease;
 }
+.trip-log-name { color: var(--text-secondary); font-weight: 500; }
+.trip-log > li:not(.passed) .trip-log-name { color: var(--accent); }
+.trip-log-detail { color: var(--text-secondary); overflow-wrap: anywhere; }
+.trip-log > li.passed .trip-log-detail { color: var(--text-muted); }
+.trip-log-ms { font-family: var(--mono); font-size: 0.68rem; white-space: nowrap; }
 
-.pipeline-step.done {
-  opacity: 0.5;
+.trip-hits {
+  grid-column: 2 / -1;
+  list-style: none;
+  margin: 0.15rem 0 0.2rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+.trip-hits li {
+  display: grid;
+  grid-template-columns: 3rem 2.2rem 1fr;
+  gap: 0.45rem;
+  align-items: center;
+  opacity: 0;
+  animation: fadeSlide 0.3s ease forwards;
+}
+.trip-hit-bar { height: 3px; border-radius: 2px; background: var(--border); overflow: hidden; }
+.trip-hit-bar span { display: block; height: 100%; background: var(--accent); opacity: 0.75; }
+.trip-hit-score { font-family: var(--mono); font-size: 0.66rem; text-align: right; }
+.trip-hit-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trip-hit-text b { font-weight: 500; color: var(--text-secondary); }
+
+/* Finished: one line that opens the whole trip again. */
+.trip-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.1rem 0;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  text-align: left;
+  max-width: calc(100% - 4.5rem); /* clear of the Copy button in the same corner */
+  cursor: pointer;
+}
+.trip-summary:hover { color: var(--text-secondary); }
+.trip-summary svg { transition: transform 0.2s ease; }
+.trip.open .trip-summary svg { transform: rotate(90deg); }
+.trip.folded .trip-train { animation: none; }
+.trip.folded:not(.open) .trip-track,
+.trip.folded:not(.open) .trip-log { display: none; }
+.trip.folded.open .trip-track { margin-top: 0.5rem; }
+
+@media (max-width: 480px) {
+  .trip-log > li { grid-template-columns: 3rem 1fr auto; gap: 0.35rem; }
+  .trip-hits li { grid-template-columns: 2.2rem 2rem 1fr; }
+  .trip-hits.one-file b { display: none; }
 }
 
-.pipeline-step.done .pipeline-dot {
-  background: var(--success);
-  animation: none;
+@media (prefers-reduced-motion: reduce) {
+  .trip-train, .trip-rail-fill, .trip-log > li, .trip-hits li { transition: none; animation: none; opacity: 1; }
 }
 
-.pipeline-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex-shrink: 0;
-  animation: pulse 1s ease-in-out infinite;
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 0.4; transform: scale(0.9); }
-  50% { opacity: 1; transform: scale(1.1); }
-}
 
 /* -- Copy buttons --------------------------------------------------------- */
 .copy-msg-btn {
@@ -1446,16 +1554,6 @@ body {
 @keyframes textFadeIn {
   from { opacity: 0.4; }
   to { opacity: 1; }
-}
-
-/* Pipeline steps — improved */
-.pipeline-status .pipeline-step {
-  animation: stepSlideIn 0.3s ease-out;
-}
-
-@keyframes stepSlideIn {
-  from { opacity: 0; transform: translateX(-8px); }
-  to { opacity: 1; transform: translateX(0); }
 }
 
 /* -- Document preview mobile responsive ---------------------------------- */
