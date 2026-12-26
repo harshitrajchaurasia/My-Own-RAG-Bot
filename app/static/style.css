@@ -1614,6 +1614,7 @@ body {
   margin-top: 0.5rem;
 }
 .signout-link:hover { color: var(--accent); }
+.sidebar-links { display: flex; justify-content: space-between; gap: 1rem; }
 
 /* -- Citations, quote checks, model picker ------------------------------- */
 sup.cite {
