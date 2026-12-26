@@ -366,6 +366,13 @@ function wireAnswer(content, bubble, sources, webSources, check) {
     a.title = w.title || w.url; a.textContent = sup.textContent;
     sup.textContent = ""; sup.appendChild(a);
   });
+  // a citation the model put on its own line after a quote belongs to that quote
+  bubble.querySelectorAll("blockquote + p").forEach(p => {
+    if ([...p.childNodes].every(n => n.nodeName === "SUP" || !n.textContent.trim())) {
+      p.previousElementSibling.append(...p.childNodes);
+      p.remove();
+    }
+  });
   if (!check) return;
   const words = t => (t.toLowerCase().replace(/\[w?\d+\]/g, " ").match(/[a-z0-9$%]+/g) || []).join(" ");
   const found = (check.quotes_found || []).map(words);
