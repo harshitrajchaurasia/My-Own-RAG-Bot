@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>QuillShift - Intelligent Document Chat</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect x='15' y='10' width='45' height='60' rx='8' fill='%23e5784e' opacity='0.3'/><rect x='30' y='20' width='45' height='60' rx='8' fill='%23e5784e'/></svg>" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23e5784e'/><rect x='13' y='10' width='27' height='35' rx='3' fill='%23fff'/><path d='M18 18h17M18 24h17M18 30h10' stroke='%23f0b49b' stroke-width='2.5' stroke-linecap='round'/><path d='M33 33h16a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4h-9l-6 5v-5h-1a4 4 0 0 1-4-4V37a4 4 0 0 1 4-4z' fill='%231a1a19'/><path d='M37.5 45.5c-.4-3 .6-5 3-6.3M44.5 45.5c-.4-3 .6-5 3-6.3' fill='none' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/><circle cx='38.5' cy='45' r='2.3' fill='%23fff'/><circle cx='45.5' cy='45' r='2.3' fill='%23fff'/></svg>">
   <meta name="description" content="Upload documents and get answers. A smart document chat tool." />
   <meta name="theme-color" content="#111110" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/style.css?v=12" />
+  <link rel="stylesheet" href="/static/style.css?v=13" />
   <script>
     // Apply theme before first paint to prevent flash
     (function(){var t=localStorage.getItem("theme");if(!t)t=window.matchMedia("(prefers-color-scheme:light)").matches?"light":"dark";if(t==="light")document.documentElement.setAttribute("data-theme","light");})();
@@ -22,14 +22,7 @@
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-header">
         <div class="logo-group">
-          <div class="logo-icon">
-            <svg width="24" height="24" viewBox="0 0 28 28" fill="none">
-              <rect x="3" y="4" width="16" height="20" rx="3" stroke="currentColor" stroke-width="2" fill="none" style="color: var(--accent)"/>
-              <rect x="9" y="2" width="16" height="20" rx="3" stroke="currentColor" stroke-width="2" fill="currentColor" fill-opacity="0.1" style="color: var(--accent)"/>
-              <line x1="13" y1="8" x2="21" y2="8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" style="color: var(--accent)"/>
-              <line x1="13" y1="12" x2="19" y2="12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" style="color: var(--accent)"/>
-            </svg>
-          </div>
+          <div class="logo-icon"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#e5784e"/><rect x="13" y="10" width="27" height="35" rx="3" fill="#fff"/><path d="M18 18h17M18 24h17M18 30h10" stroke="#f0b49b" stroke-width="2.5" stroke-linecap="round"/><path d="M33 33h16a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4h-9l-6 5v-5h-1a4 4 0 0 1-4-4V37a4 4 0 0 1 4-4z" fill="#1a1a19"/><path d="M37.5 45.5c-.4-3 .6-5 3-6.3M44.5 45.5c-.4-3 .6-5 3-6.3" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/><circle cx="38.5" cy="45" r="2.3" fill="#fff"/><circle cx="45.5" cy="45" r="2.3" fill="#fff"/></svg></div>
           <span class="logo-text">QuillShift</span>
           <button class="theme-toggle" id="themeToggle" aria-label="Toggle theme">
             <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
@@ -177,6 +170,6 @@
     // Session expired mid-use: send the user back to the login page.
     (function(f){window.fetch=function(){return f.apply(this,arguments).then(function(r){if(r.status===401)location.href="/login";return r;});};})(window.fetch);
   </script>
-  <script src="/static/app.js?v=12"></script>
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>
