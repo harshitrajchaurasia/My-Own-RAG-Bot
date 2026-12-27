@@ -1,179 +1,97 @@
-# QuillShift - Intelligent Document Chat
+# QuillShift
 
-A production-ready **Retrieval-Augmented Generation (RAG)** application that lets users upload documents and have intelligent conversations about their contents. Built to showcase modern RAG architecture with a polished, non-generic interface.
+Ask questions about your own documents and get answers that quote them. Every quote is checked word for word against the document before you see it, and every answer shows how it was found, how long it took and what it cost.
 
-**FastAPI** | **LangChain LCEL** | **FAISS** | **Claude** | **Grok** | **Vanilla JS**
+**[Live demo](https://quillshift.saakura.dev)**. It spends real API credits, so it needs a login: [ask me for one](https://harshit.saakura.dev/projects/#login).
 
-**[Live demo](https://quillshift.saakura.dev)** (it spends API credits, so it needs a login - [ask me for one](https://harshit.saakura.dev/projects/#login)) - part of my [side projects](https://harshit.saakura.dev/projects/)
+![An answer with its quote checked, the steps that found it, and its cost: 3.2 seconds, 0.59 cents](docs/preview.webp)
 
----
+## How an answer is made
 
-## Key Features
+```mermaid
+flowchart LR
+  U[Upload PDF, DOCX,<br/>TXT, MD, CSV] --> M[PII Shield masks<br/>emails, phones, IDs,<br/>card numbers]
+  M --> C[Cut into passages<br/>1000 characters]
+  C --> V[(FAISS: meaning<br/>local embeddings)]
+  C --> K[(BM25: keywords)]
+  Q([Your question]) --> V & K
+  V & K --> R[Top 6 by<br/>reciprocal rank]
+  R --> L[Claude writes,<br/>citing passages as n]
+  L --> X{Check in code:<br/>quotes word for word,<br/>citations point at<br/>passages shown}
+  X --> A([Answer + steps + cost])
+```
 
-| Feature | Details |
+The answer comes with its own receipt, the line of steps in the picture above: what was read, which passages were searched and kept (with their scores), when the model started writing, what the check found, and the tokens and cents it took.
+
+| | |
 |---|---|
-| **Multi-format Upload** | PDF, DOCX, TXT, Markdown, CSV - drag & drop or browse (5 MB per file) |
-| **Personal Data Masking** | Emails, phone, ID, card and account numbers are masked by [PII Shield](https://github.com/harshitrajchaurasia/pii-shield) before a document is indexed, so they never reach the model; names and places are kept (`PII_MASK_NAMES=1` masks them too). If PII Shield is down, the upload is refused |
-| **Vector Search** | FAISS similarity search with local `bge-small-en-v1.5` embeddings, so uploads cost nothing |
-| **Model Fallback** | Claude answers by default; if it errors or is rate-limited, Grok takes over automatically |
-| **Conversational Memory** | The last 3 Q&A turns go back to the model for natural follow-ups |
-| **Spend Controls** | Every LLM call is metered in dollars against `BUDGET_USD` (plus a daily cap); the UI shows how much is used |
-| **Source Citations** | Every answer references the exact document passages used |
-| **Distinctive UI** | Custom warm-palette theme with light/dark modes - not a generic AI chatbot |
-| **Session Isolation** | Per-session FAISS stores - users never see each other's data |
-| **Responsive Design** | Works on desktop and mobile with collapsible sidebar |
-| **Docker-ready** | One-command deployment via Docker Compose |
+| A typical answer on Claude Sonnet 5.5 | about 0.6 cents, 3 seconds |
+| Search over 3 READMEs, 26 questions I wrote | right passage in the top 6 for 25 of 26 |
+| Embeddings | `BAAI/bge-small-en-v1.5` on this server, so uploads cost nothing |
+| Models you can pick | Claude Haiku, Sonnet or Opus 5.5, or Grok. If Claude fails, Grok takes over |
 
----
+## Why it works this way
 
-## Architecture
+- **Quotes you can trust.** A model can write a quote that sounds right and is not in the document. Here the code looks for every quoted sentence in your files and marks it "found word for word", or says it was not found.
+- **Meaning and keywords together.** Meaning search finds "how is spending limited" when the document says "budget". Keyword search finds part numbers and names that meaning search blurs. Both vote, and the top 6 go to the model.
+- **Personal data stays out.** Uploads go through [PII Shield](https://github.com/harshitrajchaurasia/pii-shield) before they are indexed, so emails, phone numbers, IDs and card numbers never reach the model. If PII Shield is down, the upload is refused instead of sent unmasked.
+- **Spend you can see.** Every model call is priced and added to a dollar budget with a daily cap. The sidebar shows what is used, and a question is refused before it starts if the worst case would go over.
 
-```
-+-------------------------------------------------------------+
-|                        Browser (SPA)                         |
-|   Vanilla JS - Custom Markdown renderer - Warm palette UI    |
-+----------------------------+--------------------------------+
-                             |  REST API
-+----------------------------v--------------------------------+
-|                    FastAPI Server                             |
-|   /api/session - /api/upload - /api/chat - /api/health       |
-+----------------------------+--------------------------------+
-                             |
-+----------------------------v--------------------------------+
-|                  LangChain RAG Pipeline                       |
-|                                                              |
-|   +------+   +-------+   +---------+   +----------+         |
-|   |Parse |-->| Chunk  |-->| Embed   |-->|  FAISS   |         |
-|   |(PDF, |   |(1000t, |   |(ada-002)|   |(per-user)|         |
-|   |DOCX) |   |150 ovl)|   |         |   |          |         |
-|   +------+   +-------+   +---------+   +----+-----+         |
-|                                              |               |
-|   +------------------------------------------v-----+         |
-|   |  Query -> Top-4 similarity -> GPT-3.5 + History |         |
-|   |  Returns: answer + source citations              |         |
-|   +--------------------------------------------------+         |
-+-------------------------------------------------------------+
-```
+## Limits
 
----
+- 5 MB per file, 5 files and about 130 pages of text per conversation, questions up to 1000 characters.
+- Old `.doc` files are refused with a hint to save them as `.docx`. Scanned PDFs without a text layer cannot be read.
+- Conversations and their documents are kept in memory for 2 hours, then deleted.
+- Web search is off by default. When turned on, Claude can search up to twice per question, which adds about 6 cents on Sonnet.
 
-## Quick Start
+## Run it
 
-### Prerequisites
-- Python 3.10+
-- An [Anthropic](https://console.anthropic.com/) and/or [xAI](https://console.x.ai/) API key (Gemini and OpenAI also work)
-
-### 1. Clone & install
+You need an [Anthropic](https://console.anthropic.com/) or [xAI](https://console.x.ai/) key (Gemini and OpenAI also work), and [PII Shield](https://github.com/harshitrajchaurasia/pii-shield) running for uploads.
 
 ```bash
 git clone https://github.com/harshitrajchaurasia/My-Own-RAG-Bot.git
 cd My-Own-RAG-Bot
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+cp .env.example .env      # set ANTHROPIC_API_KEY and/or XAI_API_KEY, PII_SHIELD_URL
+bash run.sh               # or: uvicorn app.main:app --reload --port 8000
 ```
 
-### 2. Configure
+Open http://localhost:8000. With Docker: `docker compose up --build`.
+
+Settings in `.env`: `BUDGET_USD` (default 5) and `DAILY_BUDGET_USD` (1.50), `CLAUDE_MODEL`, `LOGIN_USER` and `LOGIN_PASS` to put it behind a sign-in page, `PII_MASK_NAMES=1` to mask names and places too.
+
+## Tests
+
+Offline, with fake models, so they need no key and spend nothing:
 
 ```bash
-cp .env.example .env
-# Edit .env -> set ANTHROPIC_API_KEY and/or XAI_API_KEY
+python tests/test_trip.py               # the answer pipeline (the Docker command is in its docstring)
+python -m pytest -q tests/test_mask.py  # masking before indexing, and refusing when PII Shield is down
 ```
 
-### 3. Run
+## API
 
-```bash
-bash run.sh
-# or: uvicorn app.main:app --reload --port 8000
-```
-
-Open **http://localhost:8000**
-
----
-
-## Docker
-
-```bash
-cp .env.example .env   # set ANTHROPIC_API_KEY and/or XAI_API_KEY
-docker compose up --build
-```
-
----
-
-## Deploy to Google Cloud Run (Free Tier)
-
-Google Cloud Run's free tier includes **2 million requests/month** and **360,000 GB-seconds** of compute -- more than enough for a portfolio project.
-
-```bash
-# 1. Build & push
-gcloud builds submit --tag gcr.io/YOUR_PROJECT/quillshift
-
-# 2. Deploy
-gcloud run deploy quillshift \
-  --image gcr.io/YOUR_PROJECT/quillshift \
-  --platform managed \
-  --region us-central1 \
-  --allow-unauthenticated \
-  --set-env-vars ANTHROPIC_API_KEY=sk-ant-... \
-  --memory 1Gi \
-  --cpu 1 \
-  --min-instances 0 \
-  --max-instances 2
-```
-
-> **Cost note:** With `--min-instances 0`, Cloud Run scales to zero when idle -- you only pay for actual requests. LLM costs are usage-based and capped by `BUDGET_USD`. The spend file lives in `BUDGET_FILE`; on Cloud Run mount a volume there, or the meter resets with each instance.
-
----
-
-## REST API
-
-| Method | Path | Description |
+| Method | Path | What it does |
 |---|---|---|
+| `POST` | `/api/session` | Start a conversation |
+| `POST` | `/api/upload/{id}` | Add documents (multipart) |
+| `POST` | `/api/chat/{id}/stream` | Ask, with the steps and the answer streamed as server-sent events |
+| `POST` | `/api/chat/{id}` | Ask, one JSON reply with `answer` and `sources` |
+| `GET` | `/api/budget` | Dollars spent against the budget |
 | `GET` | `/api/health` | Health check |
-| `POST` | `/api/session` | Create a new session |
-| `GET` | `/api/session/{id}` | Get session metadata |
-| `POST` | `/api/upload/{id}` | Upload documents (multipart) |
-| `POST` | `/api/chat/{id}` | Chat - returns `{answer, sources}` |
-| `GET` | `/api/budget` | Dollars spent vs the budget |
 
-Interactive docs: **http://localhost:8000/docs**
+Interactive docs at `/docs`.
 
----
-
-## Project Structure
+## What is inside
 
 ```
-My-Own-RAG-Bot/
-  app/
-    main.py          # FastAPI app, REST endpoints, health check
-    rag.py           # RAG pipeline: parse -> chunk -> embed -> retrieve -> answer
-    static/
-      index.html     # SPA shell
-      login.html     # Sign-in page, used when LOGIN_USER/LOGIN_PASS are set
-      style.css      # Custom theme with light/dark modes
-      app.js         # Client: sessions, upload, chat, markdown, citations
-  requirements.txt
-  Dockerfile           # Multi-stage build, non-root user
-  docker-compose.yml
-  run.sh
-  .env.example
-  README.md
+app/main.py         FastAPI: sessions, uploads, chat (streamed), sign-in, budget
+app/rag.py          parse, mask, chunk, embed, hybrid search, prompt, quote and citation checks, pricing
+app/static/         the page: index.html, login.html, style.css, app.js (no framework)
+tests/              test_trip.py and test_mask.py
+Dockerfile          non-root image
 ```
-
----
-
-## How It Works
-
-1. **Upload** - User drops files into the sidebar
-2. **Parse** - PyPDF2 / python-docx / plain text extraction
-3. **Mask** - the text goes through PII Shield (`PII_SHIELD_URL`); contact, ID and money details become `[EMAIL]`, `[PHONE]`, `[SSN]`...
-4. **Chunk** - RecursiveCharacterTextSplitter (1000 characters, 150 overlap)
-5. **Embed** - `BAAI/bge-small-en-v1.5` runs locally on CPU (fastembed)
-6. **Store** - FAISS in-memory vector store (per session)
-7. **Query** - User question -> embedding -> top-6 similarity search
-8. **Generate** - Claude (Grok as fallback) answers with retrieved context + recent history; token usage is priced and added to the budget
-9. **Cite** - Source document snippets returned alongside the answer
-
----
 
 ## License
 
